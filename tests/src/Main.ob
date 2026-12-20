@@ -1,0 +1,80 @@
+MODULE Main;
+IMPORT U := URI, Bytes;
+
+PROCEDURE Load(VAR dst: ARRAY OF BYTE; text: ARRAY OF CHAR): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  i := 0; WHILE (i < LEN(text)) & (text[i] # 0X) DO dst[i] := ORD(text[i]); INC(i) END
+RETURN i END Load;
+
+PROCEDURE Check(relative, expected: ARRAY OF CHAR);
+VAR base, ref, out, want: ARRAY 128 OF BYTE; tiny: ARRAY 1 OF BYTE;
+    bp, rp: Bytes.Range; n, written, at, i, rc: INTEGER; baseText: ARRAY 128 OF CHAR;
+BEGIN
+  baseText := "http://a/b/c/d;p?q"; bp.start := 0; bp.count := Load(base, baseText);
+  rp.start := 0; rp.count := Load(ref, relative); n := Load(want, expected);
+  tiny[0] := 77; written := 99;
+  rc := U.Resolve(base, ref, bp, rp, tiny, written, at);
+  ASSERT((rc = U.NoSpace) & (written = 99) & (tiny[0] = 77));
+  ASSERT((U.Resolve(base, ref, bp, rp, out, written, at) = U.Ok) & (written = n) & (at = -1));
+  FOR i := 0 TO n-1 DO ASSERT(out[i] = want[i]) END
+END Check;
+
+PROCEDURE EmptyBase;
+VAR base, rel, out, want: ARRAY 128 OF BYTE; text: ARRAY 128 OF CHAR;
+    bp, rp: Bytes.Range; n, written, at, i: INTEGER;
+BEGIN
+  text := "http://a"; bp.start := 0; bp.count := Load(base, text);
+  text := "g"; rp.start := 0; rp.count := Load(rel, text);
+  text := "http://a/g"; n := Load(want, text);
+  ASSERT((U.Resolve(base, rel, bp, rp, out, written, at) = U.Ok) & (written = n));
+  FOR i := 0 TO n-1 DO ASSERT(out[i] = want[i]) END
+END EmptyBase;
+
+PROCEDURE main(): INTEGER;
+VAR raw: ARRAY 128 OF BYTE; text, rt, et: ARRAY 128 OF CHAR; ref: U.Reference; part: Bytes.Range; at, n: INTEGER;
+BEGIN
+  text := "xxab^:x"; n := Load(raw, text); ASSERT((U.Parse(raw, 2, n-2, ref, at) = U.Malformed) & (at = 4));
+  text := "xxhttp://[::g]/"; n := Load(raw, text); ASSERT((U.Parse(raw, 2, n-2, ref, at) = U.Malformed) & (at = 12));
+  text := "xxhttp://[1::2::3]/"; n := Load(raw, text); ASSERT((U.Parse(raw, 2, n-2, ref, at) = U.Malformed) & (at = 15));
+  text := "xxhttp://[::ffff:256.1.1.1]/"; n := Load(raw, text); ASSERT((U.Parse(raw, 2, n-2, ref, at) = U.Malformed) & (at = 19));
+  text := "https://[::ffff:192.0.2.1]:8443/a%2Fb?"; n := Load(raw, text);
+  ASSERT(U.Parse(raw, 0, n, ref, at) = U.Ok); ASSERT(at = -1);
+  ASSERT(U.Part(ref, U.Host, part) & (part.count = 18));
+  ASSERT(U.Part(ref, U.Query, part) & (part.count = 0));
+  text := "/a%2Fb"; n := Load(raw, text); ASSERT(U.Parse(raw, 0, n, ref, at) = U.Ok);
+  ASSERT(U.Part(ref, U.Path, part) & (part.count = 6));
+  text := "/a%2G"; n := Load(raw, text); ASSERT((U.Parse(raw, 0, n, ref, at) = U.Malformed) & (at = 4));
+  text := "/a%2"; n := Load(raw, text); ASSERT((U.Parse(raw, 0, n, ref, at) = U.Malformed) & (at = n));
+  ASSERT(U.Part(ref, U.Path, part) & (part.count = 6));
+  ASSERT((U.Parse(raw, -1, 1, ref, at) = U.InvalidRange) & (at = -1));
+  rt := "g:h"; et := "g:h"; Check(rt, et); rt := "g"; et := "http://a/b/c/g"; Check(rt, et); rt := "./g"; et := "http://a/b/c/g"; Check(rt, et);
+  rt := "g/"; et := "http://a/b/c/g/"; Check(rt, et); rt := "/g"; et := "http://a/g"; Check(rt, et); rt := "//g"; et := "http://g"; Check(rt, et);
+  rt := "?y"; et := "http://a/b/c/d;p?y"; Check(rt, et); rt := "g?y"; et := "http://a/b/c/g?y"; Check(rt, et);
+  rt := "#s"; et := "http://a/b/c/d;p?q#s"; Check(rt, et); rt := "g#s"; et := "http://a/b/c/g#s"; Check(rt, et);
+  rt := "g?y#s"; et := "http://a/b/c/g?y#s"; Check(rt, et); rt := ";x"; et := "http://a/b/c/;x"; Check(rt, et);
+  rt := "g;x"; et := "http://a/b/c/g;x"; Check(rt, et); rt := "g;x?y#s"; et := "http://a/b/c/g;x?y#s"; Check(rt, et);
+  rt := ""; et := "http://a/b/c/d;p?q"; Check(rt, et); rt := "."; et := "http://a/b/c/"; Check(rt, et); rt := "./"; et := "http://a/b/c/"; Check(rt, et);
+  rt := ".."; et := "http://a/b/"; Check(rt, et); rt := "../"; et := "http://a/b/"; Check(rt, et); rt := "../g"; et := "http://a/b/g"; Check(rt, et);
+  rt := "../.."; et := "http://a/"; Check(rt, et); rt := "../../"; et := "http://a/"; Check(rt, et); rt := "../../g"; et := "http://a/g"; Check(rt, et);
+  rt := "../../../g"; et := "http://a/g"; Check(rt, et); rt := "../../../../g"; et := "http://a/g"; Check(rt, et);
+  rt := "/./g"; et := "http://a/g"; Check(rt, et); rt := "/../g"; et := "http://a/g"; Check(rt, et);
+  rt := "g."; et := "http://a/b/c/g."; Check(rt, et); rt := ".g"; et := "http://a/b/c/.g"; Check(rt, et); rt := "g.."; et := "http://a/b/c/g.."; Check(rt, et);
+  rt := "..g"; et := "http://a/b/c/..g"; Check(rt, et); rt := "./../g"; et := "http://a/b/g"; Check(rt, et);
+  rt := "./g/."; et := "http://a/b/c/g/"; Check(rt, et); rt := "g/./h"; et := "http://a/b/c/g/h"; Check(rt, et);
+  rt := "g/../h"; et := "http://a/b/c/h"; Check(rt, et); rt := "g;x=1/./y"; et := "http://a/b/c/g;x=1/y"; Check(rt, et);
+  rt := "g;x=1/../y"; et := "http://a/b/c/y"; Check(rt, et); rt := "g?y/./x"; et := "http://a/b/c/g?y/./x"; Check(rt, et);
+  rt := "g?y/../x"; et := "http://a/b/c/g?y/../x"; Check(rt, et); rt := "g#s/./x"; et := "http://a/b/c/g#s/./x"; Check(rt, et);
+  rt := "g#s/../x"; et := "http://a/b/c/g#s/../x"; Check(rt, et);
+  rt := "/a//."; et := "http://a/a//"; Check(rt, et); rt := "/a//b/.."; et := "http://a/a//"; Check(rt, et);
+  rt := "/a/.."; et := "http://a/"; Check(rt, et); rt := "/a///b"; et := "http://a/a///b"; Check(rt, et);
+  rt := "?"; et := "http://a/b/c/d;p?"; Check(rt, et); rt := "#"; et := "http://a/b/c/d;p?q#"; Check(rt, et);
+  rt := "http:g"; et := "http:g"; Check(rt, et);
+  rt := "/%2e%2e/g"; et := "http://a/%2e%2e/g"; Check(rt, et);
+  text := "http://[::1"; n := Load(raw, text); ASSERT((U.Parse(raw, 0, n, ref, at) = U.Malformed) & (at = n));
+  text := "http://u@a:/"; n := Load(raw, text); ASSERT(U.Parse(raw, 0, n, ref, at) = U.Ok);
+  ASSERT(U.Part(ref, U.UserInfo, part) & (part.count = 1));
+  ASSERT(U.Part(ref, U.Port, part) & (part.count = 0));
+  EmptyBase
+RETURN 0 END main;
+END Main.

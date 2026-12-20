@@ -1,0 +1,32 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    { "id": "PARSE", "statement": "Splits a reference into its parts by position, and keeps an empty part apart from a missing one.",
+      "clients": ["self", "demo"], "faults": ["empty-query"] },
+    { "id": "REJECT", "statement": "Names the exact position of what is malformed and changes nothing.",
+      "clients": ["self"], "faults": ["escape", "ipv4"] },
+    { "id": "RESOLVE", "statement": "Resolves a reference against a base as RFC 3986 gives it.",
+      "clients": ["self", "demo"], "faults": ["dot", "separator"] },
+    { "id": "FIT", "statement": "Writes a whole result or nothing.",
+      "clients": ["self", "demo"], "faults": ["short"] }
+  ],
+  "clients": [
+    { "id": "self", "package": "tests", "profiles": ["debug", "optimized", "heap-free"] },
+    { "id": "demo", "package": "tests", "main": "examples/Main.ob", "profiles": ["debug", "optimized", "heap-free"] }
+  ],
+  "faults": [
+    { "id": "empty-query", "file": "src/URI.ob", "client": "self",
+      "old": "ELSE r.present[Query] := TRUE;", "new": "ELSE r.present[Query] := q > p;", "caught": {"at": "ASSERT(U.Part(ref, U.Query, part) & (part.count = 0))"} },
+    { "id": "escape", "file": "src/URI.ob", "client": "self",
+      "old": "ELSIF ~Hex(raw[i+2]) THEN at := i+2; ok := FALSE", "new": "ELSIF FALSE THEN at := i+2; ok := FALSE", "caught": {"at": "\"/a%2G\""} },
+    { "id": "ipv4", "file": "src/URI.ob", "client": "self",
+      "old": "(n > 255)", "new": "(n > 999)", "caught": {"at": "256.1.1.1"} },
+    { "id": "dot", "file": "src/URI.ob", "client": "self",
+      "old": "ok := VByte(base, rel, view, first) = 46;", "new": "ok := VByte(base, rel, view, first) = 47;", "caught": {"at": "= U.Ok) & (written = n) & (at = -1))"} },
+    { "id": "separator", "file": "src/URI.ob", "client": "self",
+      "old": "IF emitted > 0 THEN DEC(p); dst[p] := 47 END", "new": "IF emitted > 0 THEN DEC(p); dst[p] := 46 END", "caught": {"says": "Main.ob:20:"} },
+    { "id": "short", "file": "src/URI.ob", "client": "self",
+      "old": "IF ~ok OR (n > LEN(dst)) THEN status := NoSpace", "new": "IF ~ok OR (n > LEN(dst)) THEN written := n; status := NoSpace", "caught": {"at": "ASSERT((rc = U.NoSpace) & (written = 99) & (tiny[0] = 77))"} }
+  ],
+  "example": { "package": "examples", "main": "examples/Main.ob", "profile": "heap-free" }
+}

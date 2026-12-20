@@ -1,0 +1,126 @@
+module URI::Bosun.
+use Bosun::Tasks.
+
+;; Pack the candidate without publishing.
+export check -> Text [
+  run named: "pack" program: "gritpack" args: #( "pack", "--output", ".bosun/uri.capsule" ) timeout: 1min.
+  ret "check".
+].
+
+client compiler: Text scratch: Text stdlib: Text suite: Text profile: Text fault: Text -> Text [
+  run named: "suite" program: "test" args: #( suite, "=", "self", "-o", suite, "=", "demo" ) timeout: 5s.
+  run named: "profile" program: "test" args: #( profile, "=", "debug", "-o", profile, "=", "optimized", "-o", profile, "=", "heap-free" ) after: #( "suite" ) timeout: 5s.
+  prior := "profile".
+  run named: "stdlib identity" program: "sh" args: #( "tests/verify-stdlib.sh", stdlib ) after: #( prior ) timeout: 30s.
+  work := scratch append: "/work".
+  lib := work append: "/uri".
+  dep := work append: "/stdlib".
+  app := work append: "/client".
+  exe := scratch append: "/client.bin".
+  run named: "fresh" program: "mkdir" args: #( work ) after: #( "stdlib identity" ) timeout: 5s.
+  run named: "members" program: "mkdir" args: #( lib, dep, app ) after: #( "fresh" ) timeout: 5s.
+  run named: "library" program: "cp" args: #( "-R", "src", "gritpack.toml", "README.md", "LICENSE", lib ) after: #( "members" ) timeout: 10s.
+  prior := "library".
+  (fault = "") ifFalse: [
+    (fault = "wrong") ifFalse: [
+      file := lib append: "/src/URI.ob".
+      old := "ok := VByte(base, rel, view, first) = 46;". replacement := "ok := VByte(base, rel, view, first) = 47;".
+      (fault = "separator") ifTrue: [ old := "IF emitted > 0 THEN DEC(p); dst[p] := 47 END". replacement := "IF emitted > 0 THEN DEC(p); dst[p] := 46 END". ].
+      (fault = "escape") ifTrue: [ old := "ELSIF ~Hex(raw[i+2]) THEN at := i+2; ok := FALSE". replacement := "ELSIF FALSE THEN at := i+2; ok := FALSE". ].
+      run named: "fault" program: "test" args: #( fault, "=", "dot", "-o", fault, "=", "separator", "-o", fault, "=", "escape" ) after: #( prior ) timeout: 5s.
+      run named: "plant" program: "sh" args: #( "tests/plant.sh", file, old, replacement ) after: #( "fault" ) timeout: 10s.
+      prior := "plant".
+    ].
+  ].
+  run named: "stdlib" program: "cp" args: #( "-R", (stdlib append: "/src"), (stdlib append: "/gritpack.toml"), (stdlib append: "/README.md"), (stdlib append: "/LICENSE"), dep ) after: #( prior ) timeout: 15s.
+  run named: "manifest" program: "cp" args: #( "tests/gritpack.toml", app ) after: #( "stdlib" ) timeout: 5s.
+  run named: "client directory" program: "mkdir" args: #( (app append: "/src") ) after: #( "manifest" ) timeout: 5s.
+  source := "tests/src/Main.ob".
+  (suite = "demo") ifTrue: [ source := "examples/Main.ob" ].
+  run named: "client" program: "cp" args: #( source, (app append: "/src/Main.ob") ) after: #( "client directory" ) timeout: 5s.
+  prior := "client".
+  (fault = "wrong") ifTrue: [
+    run named: "wrong oracle" program: "sh" args: #( "tests/plant.sh", (app append: "/src/Main.ob"), "(part.count = 18)", "(part.count = 19)" ) after: #( prior ) timeout: 10s.
+    prior := "wrong oracle".
+  ].
+  run named: "workspace" program: "gritpack" args: #( "workspace", "init", "--path", work ) after: #( prior ) timeout: 30s.
+  flags := #( "build", work, "-o", exe ).
+  (profile = "debug") ifTrue: [ flags := flags push: "--heap-stats" ].
+  (profile = "optimized") ifTrue: [ flags := (flags push: "-O") push: "--heap-stats" ].
+  (profile = "heap-free") ifTrue: [ flags := ((flags push: "-O") push: "--heap") push: "none" ].
+  run named: "build" program: compiler args: flags after: #( "workspace" ) timeout: 2min.
+  run named: "identity" program: "sha256sum" args: #( compiler, exe ) after: #( "build" ) timeout: 10s.
+  (profile = "heap-free") ifTrue: [ run named: "client result" program: exe args: (List empty: Text) after: #( "identity" ) timeout: 30s. ].
+  (profile = "heap-free") ifFalse: [ run named: "client result" program: "sh" args: #( "tests/uri-observe.sh", exe, (scratch append: "/client.log") ) after: #( "identity" ) timeout: 30s. ].
+  ret "client".
+].
+
+;; Run the self client or the independent URI caller.
+export test compiler: Text scratch: Text stdlib: Text suite: Text profile: Text -> Text [
+  ret client compiler: compiler scratch: scratch stdlib: stdlib suite: suite profile: profile fault: "".
+].
+
+;; Plant one fault in a disposable self-client workspace.
+export mutate compiler: Text scratch: Text stdlib: Text profile: Text fault: Text -> Text [
+  run named: "nonempty fault" program: "test" args: #( "-n", fault ) timeout: 5s.
+  ret client compiler: compiler scratch: scratch stdlib: stdlib suite: "self" profile: profile fault: fault.
+].
+;; Install into a fresh consumer and run the example.
+export install compiler: Text scratch: Text hub: Text ca: Text path: Text -> Text [
+  root := projectPath of: ".".
+  base := scratch append: "/staging".
+  app := base append: "/client".
+  envpath := "PATH=" append: path.
+  home := "HOME=" append: (base append: "/first-home").
+  gp := "GRITPACK_HOME=" append: (base append: "/first-gp").
+  cache := "XDG_CACHE_HOME=" append: (base append: "/first-cache").
+  run named: "fresh" program: "mkdir" args: #( base ) timeout: 10s.
+  run named: "directories" program: "mkdir" args: #( app, (app append: "/src"), (base append: "/first-home"), (base append: "/first-gp"), (base append: "/first-cache") ) after: #( "fresh" ) timeout: 10s.
+  run named: "manifest" program: "cp" args: #( "examples/gritpack.toml", (app append: "/gritpack.toml") ) after: #( "directories" ) timeout: 10s.
+  run named: "install" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "add", "@oberon/uri", "=0.1.0", "--hub", hub, "--ca", ca ) after: #( "manifest" ) timeout: 2min.
+  run named: "verify" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "verify" ) after: #( "install" ) timeout: 30s.
+  run named: "lock digest" program: "awk" args: #( "-v", ("capsule=" append: (root append: "/.bosun/uri.capsule")), "-v", ("output=" append: (base append: "/capsule.sha256")), "-f", "tests/staging-lock.awk", (app append: "/gritpack.lock") ) after: #( "verify" ) timeout: 10s.
+  run named: "capsule" program: "sha256sum" args: #( "-c", (base append: "/capsule.sha256") ) after: #( "lock digest" ) timeout: 10s.
+  run named: "compare README.md" program: "diff" args: #( "-r", "README.md", (app append: "/packages/@oberon/uri/README.md") ) after: #( "capsule" ) timeout: 10s.
+  run named: "compare LICENSE" program: "diff" args: #( "-r", "LICENSE", (app append: "/packages/@oberon/uri/LICENSE") ) after: #( "compare README.md" ) timeout: 10s.
+  run named: "compare gritpack.toml" program: "diff" args: #( "-r", "gritpack.toml", (app append: "/packages/@oberon/uri/gritpack.toml") ) after: #( "compare LICENSE" ) timeout: 10s.
+  run named: "compare src" program: "diff" args: #( "-r", "src", (app append: "/packages/@oberon/uri/src") ) after: #( "compare gritpack.toml" ) timeout: 10s.
+  run named: "save lock" program: "cp" args: #( (app append: "/gritpack.lock"), (base append: "/original.lock") ) after: #( "compare src" ) timeout: 10s.
+  run named: "save packages" program: "cp" args: #( "-R", (app append: "/packages"), (base append: "/first-packages") ) after: #( "save lock" ) timeout: 10s.
+  run named: "example source" program: "cp" args: #( "examples/Main.ob", (app append: "/src/Main.ob") ) after: #( "save packages" ) timeout: 10s.
+  run named: "readme example" program: "awk" args: #( "-v", ("output=" append: (base append: "/readme.ob")), "-f", "tests/staging-example.awk", "README.md" ) after: #( "example source" ) timeout: 10s.
+  run named: "compare example" program: "cmp" args: #( (base append: "/readme.ob"), (app append: "/src/Main.ob") ) after: #( "readme example" ) timeout: 10s.
+  run named: "build" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, compiler, "build", ".", "-O", "--heap", "none", "-o", (base append: "/first-demo") ) after: #( "compare example" ) timeout: 2min.
+  run named: "identity" program: "sha256sum" args: #( compiler, (base append: "/first-demo"), (app append: "/gritpack.lock") ) after: #( "build" ) timeout: 10s.
+  run named: "example" program: (base append: "/first-demo") args: (List empty: Text) after: #( "identity" ) timeout: 30s.
+  ret "install".
+].
+
+
+;; Restore the same lock into empty caches and run the example.
+export restore compiler: Text scratch: Text hub: Text ca: Text path: Text -> Text [
+  root := projectPath of: ".".
+  base := scratch append: "/staging".
+  app := base append: "/cold-client".
+  envpath := "PATH=" append: path.
+  home := "HOME=" append: (base append: "/cold-home").
+  gp := "GRITPACK_HOME=" append: (base append: "/cold-gp").
+  cache := "XDG_CACHE_HOME=" append: (base append: "/cold-cache").
+  run named: "fresh cold directories" program: "mkdir" args: #( app, (base append: "/cold-home"), (base append: "/cold-gp"), (base append: "/cold-cache") ) timeout: 10s.
+  run named: "copy consumer" program: "cp" args: #( "-R", (base append: "/client/src"), (base append: "/client/gritpack.toml"), app ) after: #( "fresh cold directories" ) timeout: 10s.
+  run named: "copy lock" program: "cp" args: #( (base append: "/original.lock"), (app append: "/gritpack.lock") ) after: #( "copy consumer" ) timeout: 10s.
+  run named: "restore" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "sync", "--frozen", "--hub", hub, "--ca", ca ) after: #( "copy lock" ) timeout: 2min.
+  run named: "verify" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "verify" ) after: #( "restore" ) timeout: 30s.
+  run named: "lock digest" program: "awk" args: #( "-v", ("capsule=" append: (root append: "/.bosun/uri.capsule")), "-v", ("output=" append: (base append: "/capsule.sha256")), "-f", "tests/staging-lock.awk", (app append: "/gritpack.lock") ) after: #( "verify" ) timeout: 10s.
+  run named: "capsule" program: "sha256sum" args: #( "-c", (base append: "/capsule.sha256") ) after: #( "lock digest" ) timeout: 10s.
+  run named: "compare README.md" program: "diff" args: #( "-r", "README.md", (app append: "/packages/@oberon/uri/README.md") ) after: #( "capsule" ) timeout: 10s.
+  run named: "compare LICENSE" program: "diff" args: #( "-r", "LICENSE", (app append: "/packages/@oberon/uri/LICENSE") ) after: #( "compare README.md" ) timeout: 10s.
+  run named: "compare gritpack.toml" program: "diff" args: #( "-r", "gritpack.toml", (app append: "/packages/@oberon/uri/gritpack.toml") ) after: #( "compare LICENSE" ) timeout: 10s.
+  run named: "compare src" program: "diff" args: #( "-r", "src", (app append: "/packages/@oberon/uri/src") ) after: #( "compare gritpack.toml" ) timeout: 10s.
+  run named: "same lock" program: "cmp" args: #( (base append: "/original.lock"), (app append: "/gritpack.lock") ) after: #( "compare src" ) timeout: 10s.
+  run named: "same packages" program: "diff" args: #( "-r", (base append: "/first-packages"), (app append: "/packages") ) after: #( "same lock" ) timeout: 10s.
+  run named: "build" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, compiler, "build", ".", "-O", "--heap", "none", "-o", (base append: "/cold-demo") ) after: #( "same packages" ) timeout: 2min.
+  run named: "identity" program: "sha256sum" args: #( compiler, (base append: "/cold-demo"), (app append: "/gritpack.lock") ) after: #( "build" ) timeout: 10s.
+  run named: "example" program: (base append: "/cold-demo") args: (List empty: Text) after: #( "identity" ) timeout: 30s.
+  ret "restore".
+].

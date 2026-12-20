@@ -1,0 +1,10 @@
+[package]
+name = "@oberon/uri-client"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+files = ["src/**"]
+
+[dependencies]
+"@oberon/uri" = "=0.1.0"
+"@oberon/stdlib" = "=1.0.0"
