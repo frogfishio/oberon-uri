@@ -1,0 +1,303 @@
+(** Takes the reference to a resource apart and resolves one against a base, as RFC 3986 says, in arrays of yours and without a
+    heap. URI.Strings does the same with texts, and is what most programs want. URI.Percent puts text into a URI and takes it out.
+    Nothing is decoded here, so the parts are the bytes of the source: /a%2Fb is one segment, and %2E%2E is no way up. *)
+MODULE URI;
+IMPORT S := URI.Internal.Syntax, Bytes;
+
+CONST
+  (** Done. *)
+  Ok* = 0;
+  (** The range does not fit its array. Nothing was changed. *)
+  InvalidRange* = 1;
+  (** The bytes are no reference of RFC 3986. errorAt is the first that is wrong, or the end if something is missing there. *)
+  Malformed* = 2;
+  (** From Resolve: the result does not fit into dst. As many bytes as base and reference have together, and two more, are always
+      enough. *)
+  NoSpace* = 3;
+  (** From Resolve: the base is no URI with a scheme. errorAt is a place in the base, or -1 if only the scheme is missing. *)
+  InvalidBase* = 4;
+
+  (* These seven are the numbers of URI.Internal.Syntax. *)
+
+  (** A part, for Part: what stands before the first colon, such as https. *)
+  Scheme* = 0;
+  (** A part: what stands before the @. A password in it ends up in logs. *)
+  UserInfo* = 1;
+  (** A part: a name or an address, such as a.example, 192.0.2.1 or [::1] with its brackets. It can be empty, as in file:///x. *)
+  Host* = 2;
+  (** A part: the digits behind the colon. It can be empty, and it can be a number that no port has. *)
+  Port* = 3;
+  (** A part that every reference has, though it is often empty. *)
+  Path* = 4;
+  (** A part: what stands behind the first question mark. *)
+  Query* = 5;
+  (** A part: what stands behind the #. *)
+  Fragment* = 6;
+
+TYPE
+  (** Where the parts are, from Parse. It has places in the array and no bytes, so keep the array as it is while you use this. *)
+  Reference* = RECORD spans: ARRAY 7 OF Bytes.Range; present: ARRAY 7 OF BOOLEAN; valid: BOOLEAN END;   (* LIMITS.md#parts-of-a-uri *)
+
+  (* A path of two pieces, one from the base and one from the reference, and what becomes of it without its dot segments. *)
+  PathView = RECORD baseStart, baseCount, refStart, refCount, total, begin, length: INTEGER; synthetic, normal, root, trailing, prefix, guarded: BOOLEAN END;
+
+(* Whether the bytes from start to end may stand in this part. *)
+PROCEDURE Validate(raw: ARRAY OF BYTE; start, end, kind: INTEGER; VAR at: INTEGER): BOOLEAN;
+VAR i: INTEGER; b: BYTE; ok: BOOLEAN;
+BEGIN
+  i := start; ok := TRUE;
+  WHILE (i < end) & ok DO
+    b := raw[i];
+    IF b = 37 THEN
+      IF i+1 >= end THEN at := end; ok := FALSE
+      ELSIF ~S.Hex(raw[i+1]) THEN at := i+1; ok := FALSE
+      ELSIF i+2 >= end THEN at := end; ok := FALSE
+      ELSIF ~S.Hex(raw[i+2]) THEN at := i+2; ok := FALSE
+      ELSE INC(i, 3) END
+    ELSIF S.Allowed(b, kind) THEN INC(i)
+    ELSE at := i; ok := FALSE END
+  END
+RETURN ok END Validate;
+
+(** Where this part is in the array that was read. FALSE if value does not have it, and then span stays as it was: http://a? has a
+    query, an empty one, and http://a has none. *)
+PROCEDURE Part*(value: Reference; kind: INTEGER; VAR span: Bytes.Range): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := value.valid & (kind >= Scheme) & (kind <= Fragment);
+  IF ok THEN ok := value.present[kind]; IF ok THEN span := value.spans[kind] END END
+RETURN ok END Part;
+
+(** Take count bytes of raw from start on apart. Ok, Malformed or InvalidRange. If it is not Ok, value stays as it was, and errorAt
+    is a place in raw, or -1 for InvalidRange. *)
+PROCEDURE Parse*(raw: ARRAY OF BYTE; start, count: INTEGER;
+                 VAR value: Reference; VAR errorAt: INTEGER): INTEGER;
+VAR r: Reference; p, end, q, authorityEnd, hostStart, hostEnd, colon, atSign, i, status: INTEGER;
+    ok: BOOLEAN;
+BEGIN
+  errorAt := -1; status := Ok;
+  IF ~Bytes.ValidRange(LEN(raw), start, count) THEN status := InvalidRange
+  ELSE
+    p := start; end := start+count; q := p;
+    WHILE (q < end) & (raw[q] # 47) & (raw[q] # 63) & (raw[q] # 35) & (raw[q] # 58) DO INC(q) END;
+    IF (q < end) & (raw[q] = 58) THEN
+      ok := q > start; errorAt := start;
+      IF ok THEN ok := S.Alpha(raw[start]) END;
+      i := start+1;
+      WHILE ok & (i < q) DO
+        ok := S.Alpha(raw[i]) OR S.Digit(raw[i]) OR (raw[i] = 43) OR (raw[i] = 45) OR (raw[i] = 46);
+        IF ~ok THEN errorAt := i ELSE INC(i) END
+      END;
+      IF ~ok THEN status := Malformed
+      ELSE r.present[Scheme] := TRUE; r.spans[Scheme].start := start; r.spans[Scheme].count := q-start; p := q+1 END
+    END;
+    IF (status = Ok) & (p+1 < end) & (raw[p] = 47) & (raw[p+1] = 47) THEN
+      INC(p, 2); authorityEnd := p;
+      WHILE (authorityEnd < end) & (raw[authorityEnd] # 47) & (raw[authorityEnd] # 63) & (raw[authorityEnd] # 35) DO INC(authorityEnd) END;
+      atSign := p; WHILE (atSign < authorityEnd) & (raw[atSign] # 64) DO INC(atSign) END;
+      hostStart := p;
+      IF atSign < authorityEnd THEN
+        IF ~Validate(raw, p, atSign, UserInfo, errorAt) THEN status := Malformed
+        ELSE r.present[UserInfo] := TRUE; r.spans[UserInfo].start := p; r.spans[UserInfo].count := atSign-p; hostStart := atSign+1 END
+      END;
+      IF status = Ok THEN
+        hostEnd := authorityEnd; colon := -1;
+        IF (hostStart < authorityEnd) & (raw[hostStart] = 91) THEN
+          q := hostStart+1; WHILE (q < authorityEnd) & (raw[q] # 93) DO INC(q) END;
+          IF ~S.Literal(raw, hostStart+1, q, errorAt) THEN status := Malformed
+          ELSIF q = authorityEnd THEN status := Malformed; errorAt := q
+          ELSE
+            hostEnd := q+1;
+            IF hostEnd < authorityEnd THEN
+              IF raw[hostEnd] = 58 THEN colon := hostEnd ELSE status := Malformed; errorAt := hostEnd END
+            END
+          END
+        ELSE
+          i := hostStart; WHILE (i < authorityEnd) & (raw[i] # 58) DO INC(i) END;
+          IF i < authorityEnd THEN colon := i; hostEnd := i END;
+          IF ~Validate(raw, hostStart, hostEnd, Host, errorAt) THEN status := Malformed END
+        END;
+        IF status = Ok THEN
+          r.present[Host] := TRUE; r.spans[Host].start := hostStart; r.spans[Host].count := hostEnd-hostStart;
+          IF colon >= 0 THEN
+            r.present[Port] := TRUE; r.spans[Port].start := colon+1; r.spans[Port].count := authorityEnd-colon-1;
+            i := colon+1;
+            WHILE (i < authorityEnd) & (status = Ok) DO
+              IF ~S.Digit(raw[i]) THEN status := Malformed; errorAt := i END; INC(i)
+            END
+          END
+        END
+      END;
+      p := authorityEnd
+    END;
+    IF status = Ok THEN
+      q := p; WHILE (q < end) & (raw[q] # 63) & (raw[q] # 35) DO INC(q) END;
+      IF ~Validate(raw, p, q, Path, errorAt) THEN status := Malformed
+      ELSE r.present[Path] := TRUE; r.spans[Path].start := p; r.spans[Path].count := q-p; p := q END
+    END;
+    IF (status = Ok) & (p < end) & (raw[p] = 63) THEN
+      INC(p); q := p; WHILE (q < end) & (raw[q] # 35) DO INC(q) END;
+      IF ~Validate(raw, p, q, Query, errorAt) THEN status := Malformed
+      ELSE r.present[Query] := TRUE; r.spans[Query].start := p; r.spans[Query].count := q-p; p := q END
+    END;
+    IF (status = Ok) & (p < end) & (raw[p] = 35) THEN
+      INC(p);
+      IF ~Validate(raw, p, end, Fragment, errorAt) THEN status := Malformed
+      ELSE r.present[Fragment] := TRUE; r.spans[Fragment].start := p; r.spans[Fragment].count := end-p; p := end END
+    END;
+    IF status = Ok THEN errorAt := -1; r.valid := TRUE; value := r END
+  END
+RETURN status END Parse;
+
+PROCEDURE VByte(base, rel: ARRAY OF BYTE; view: PathView; index: INTEGER): BYTE;
+VAR b: BYTE;
+BEGIN
+  IF view.synthetic THEN
+    IF index = 0 THEN b := 47 ELSE DEC(index); IF index < view.baseCount THEN b := base[view.baseStart+index] ELSE b := rel[view.refStart+(index-view.baseCount)] END END
+  ELSIF index < view.baseCount THEN b := base[view.baseStart+index]
+  ELSE b := rel[view.refStart+(index-view.baseCount)] END
+RETURN b END VByte;
+
+PROCEDURE IsDot(base, rel: ARRAY OF BYTE; view: PathView; first, last, dots: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := last-first = dots;
+  IF ok THEN
+    ok := VByte(base, rel, view, first) = 46;
+    IF ok & (dots = 2) THEN ok := VByte(base, rel, view, first+1) = 46 END
+  END
+RETURN ok END IsDot;
+
+(* Reverse segment analysis uses constant space; a later .. cancels one segment. *)
+PROCEDURE PathInfo(base, rel: ARRAY OF BYTE; VAR view: PathView);
+VAR right, left, boundary, skipped, selected, sum, firstStart, firstLength: INTEGER;
+    isOne, isTwo, keep, done, stripping: BOOLEAN;
+BEGIN
+  view.begin := 0; stripping := TRUE;
+  WHILE stripping & (view.begin+1 < view.total) & (VByte(base, rel, view, view.begin) = 46) DO
+    IF VByte(base, rel, view, view.begin+1) = 47 THEN INC(view.begin, 2)
+    ELSIF (view.begin+2 < view.total) & (VByte(base, rel, view, view.begin+1) = 46) & (VByte(base, rel, view, view.begin+2) = 47) THEN INC(view.begin, 3)
+    ELSE stripping := FALSE END
+  END;
+  boundary := view.begin; view.root := FALSE;
+  IF (boundary < view.total) & (VByte(base, rel, view, boundary) = 47) THEN view.root := TRUE; INC(boundary) END;
+  right := view.total; skipped := 0; selected := 0; sum := 0; firstStart := boundary; done := FALSE;
+  WHILE ~done DO
+    left := right;
+    WHILE (left > boundary) & (VByte(base, rel, view, left-1) # 47) DO DEC(left) END;
+    isOne := IsDot(base, rel, view, left, right, 1); isTwo := IsDot(base, rel, view, left, right, 2);
+    IF (right = view.total) & (isOne OR isTwo) & (left > view.begin) THEN view.trailing := TRUE END;
+    keep := ~(isOne OR isTwo);
+    IF isTwo THEN INC(skipped)
+    ELSIF keep & (skipped > 0) THEN DEC(skipped); keep := FALSE END;
+    IF keep THEN
+      INC(selected); INC(sum, right-left); firstStart := left; firstLength := right-left
+    END;
+    IF left = boundary THEN done := TRUE ELSE right := left-1 END
+  END;
+  view.prefix := view.root OR ((~view.root) & (selected > 0) & (firstStart > view.begin));
+  view.length := sum;
+  IF selected > 1 THEN INC(view.length, selected-1) END;
+  IF view.prefix THEN INC(view.length) END;
+  IF view.trailing THEN
+    IF (view.length = 0) OR (selected > 0) THEN INC(view.length) ELSE view.trailing := FALSE END
+  END;
+  (* It would begin with two slashes. *)
+  view.guarded := view.prefix & (selected > 0) & (firstLength = 0) & (view.length > 1)
+END PathInfo;
+
+PROCEDURE WritePath(base, rel: ARRAY OF BYTE; view: PathView; VAR dst: ARRAY OF BYTE; start: INTEGER);
+VAR right, left, boundary, skipped, emitted, i, p: INTEGER; isOne, isTwo, keep, done: BOOLEAN;
+BEGIN
+  IF ~view.normal THEN
+    FOR i := 0 TO view.total-1 DO dst[start+i] := VByte(base, rel, view, i) END
+  ELSE
+    p := start+view.length;
+    IF view.trailing THEN DEC(p); dst[p] := 47 END;
+    boundary := view.begin; IF view.root THEN INC(boundary) END;
+    right := view.total; skipped := 0; emitted := 0; done := FALSE;
+    WHILE ~done DO
+      left := right;
+      WHILE (left > boundary) & (VByte(base, rel, view, left-1) # 47) DO DEC(left) END;
+      isOne := IsDot(base, rel, view, left, right, 1); isTwo := IsDot(base, rel, view, left, right, 2);
+      keep := ~(isOne OR isTwo);
+      IF isTwo THEN INC(skipped) ELSIF keep & (skipped > 0) THEN DEC(skipped); keep := FALSE END;
+      IF keep THEN
+        IF emitted > 0 THEN DEC(p); dst[p] := 47 END;
+        i := right; WHILE i > left DO DEC(i); DEC(p); dst[p] := VByte(base, rel, view, i) END;
+        INC(emitted)
+      END;
+      IF left = boundary THEN done := TRUE ELSE right := left-1 END
+    END;
+    IF view.prefix THEN DEC(p); dst[p] := 47 END;
+    ASSERT(p = start)
+  END
+END WritePath;
+
+PROCEDURE Put(VAR dst: ARRAY OF BYTE; VAR n: INTEGER; b: BYTE; writing: BOOLEAN);
+BEGIN IF writing THEN dst[n] := b END; INC(n) END Put;
+
+PROCEDURE Copy(raw: ARRAY OF BYTE; part: Bytes.Range; VAR dst: ARRAY OF BYTE; VAR n: INTEGER; writing: BOOLEAN);
+VAR i: INTEGER;
+BEGIN
+  IF writing THEN FOR i := 0 TO part.count-1 DO dst[n+i] := raw[part.start+i] END END;
+  INC(n, part.count)
+END Copy;
+
+(* The user, the host and the port, with the slashes before them. *)
+PROCEDURE PutServer(raw: ARRAY OF BYTE; r: Reference; VAR dst: ARRAY OF BYTE; VAR n: INTEGER; writing: BOOLEAN);
+BEGIN
+  IF r.present[Host] THEN
+    Put(dst, n, 47, writing); Put(dst, n, 47, writing);
+    IF r.present[UserInfo] THEN Copy(raw, r.spans[UserInfo], dst, n, writing); Put(dst, n, 64, writing) END;
+    Copy(raw, r.spans[Host], dst, n, writing);
+    IF r.present[Port] THEN Put(dst, n, 58, writing); Copy(raw, r.spans[Port], dst, n, writing) END
+  END
+END PutServer;
+
+(* Section 5.3. The first time it only counts. *)
+PROCEDURE Emit(base, rel: ARRAY OF BYTE; b, r: Reference; view: PathView; VAR dst: ARRAY OF BYTE; VAR n: INTEGER; writing: BOOLEAN);
+VAR own, hasServer: BOOLEAN;
+BEGIN
+  n := 0; own := r.present[Scheme] OR r.present[Host];      (* An absolute reference takes no server from the base. *)
+  IF own THEN hasServer := r.present[Host] ELSE hasServer := b.present[Host] END;
+  IF r.present[Scheme] THEN Copy(rel, r.spans[Scheme], dst, n, writing) ELSE Copy(base, b.spans[Scheme], dst, n, writing) END;
+  Put(dst, n, 58, writing);
+  IF own THEN PutServer(rel, r, dst, n, writing) ELSE PutServer(base, b, dst, n, writing) END;
+  (* a:/.//b must not become a://b, where b is a host. RFC 3986, 3.3, forbids such a path, and 5.3 forgets it. *)
+  IF view.guarded & ~hasServer THEN Put(dst, n, 47, writing); Put(dst, n, 46, writing) END;
+  IF writing THEN WritePath(base, rel, view, dst, n) END; INC(n, view.length);
+  IF r.present[Query] THEN Put(dst, n, 63, writing); Copy(rel, r.spans[Query], dst, n, writing)
+  ELSIF b.present[Query] & ~own & (r.spans[Path].count = 0) THEN Put(dst, n, 63, writing); Copy(base, b.spans[Query], dst, n, writing) END;
+  IF r.present[Fragment] THEN Put(dst, n, 35, writing); Copy(rel, r.spans[Fragment], dst, n, writing) END
+END Emit;
+
+(** Where the reference in refPart of relative leads from the URI in basePart of base. It is written to the start of dst, and written
+    is its length. Dot segments are gone, unless the reference has no path and takes that of the base. An escaped one
+    stays: whoever decodes the path afterwards has to look again.
+    Ok, or Malformed for the reference, InvalidBase, InvalidRange or NoSpace. Then dst and written stay as they were, and errorAt is
+    a place in relative, or in base after InvalidBase, or -1. dst must not be the same array as base or relative. *)
+PROCEDURE Resolve*(base, relative: ARRAY OF BYTE; basePart, refPart: Bytes.Range;
+                   VAR dst: ARRAY OF BYTE; VAR written, errorAt: INTEGER): INTEGER;
+VAR b, r: Reference; view: PathView; status, n: INTEGER;
+BEGIN
+  status := Parse(base, basePart.start, basePart.count, b, errorAt);
+  IF (status = Malformed) OR (status = Ok) & ~b.present[Scheme] THEN status := InvalidBase
+  ELSIF status = Ok THEN status := Parse(relative, refPart.start, refPart.count, r, errorAt) END;
+  IF status = Ok THEN
+    view.refStart := r.spans[Path].start; view.refCount := r.spans[Path].count; view.normal := TRUE;
+    IF ~r.present[Scheme] & ~r.present[Host] THEN
+      IF view.refCount = 0 THEN view.baseStart := b.spans[Path].start; view.baseCount := b.spans[Path].count; view.normal := FALSE
+      ELSIF relative[view.refStart] # 47 THEN
+        view.baseStart := b.spans[Path].start; view.baseCount := b.spans[Path].count;
+        IF b.present[Host] & (view.baseCount = 0) THEN view.synthetic := TRUE
+        ELSE WHILE (view.baseCount > 0) & (base[view.baseStart+view.baseCount-1] # 47) DO DEC(view.baseCount) END END
+      END
+    END;
+    view.total := view.baseCount+view.refCount; IF view.synthetic THEN INC(view.total) END;
+    view.length := view.total; IF view.normal THEN PathInfo(base, relative, view) END;
+    Emit(base, relative, b, r, view, dst, n, FALSE);
+    IF n > LEN(dst) THEN status := NoSpace ELSE Emit(base, relative, b, r, view, dst, written, TRUE) END
+  END
+RETURN status END Resolve;
+END URI.

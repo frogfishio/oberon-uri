@@ -1,0 +1,142 @@
+MODULE Main;
+(* URI alone, in arrays and without a heap: the examples of RFC 3986, and what must be refused and where. *)
+IMPORT U := URI, Bytes;
+
+CONST Base = "http://a/b/c/d;p?q"::bytes;
+
+VAR r, kept: U.Reference; part: Bytes.Range; at: INTEGER;
+
+(* The part is there and has these bytes. *)
+PROCEDURE Is(raw: ARRAY OF BYTE; kind: INTEGER; want: ARRAY OF BYTE): BOOLEAN;
+VAR good: BOOLEAN; i: INTEGER;
+BEGIN
+  good := U.Part(r, kind, part); IF good THEN good := part.count = LEN(want) END;
+  WHILE good & (i < LEN(want)) DO good := raw[part.start + i] = want[i]; INC(i) END
+RETURN good
+END Is;
+
+PROCEDURE Missing(kind: INTEGER): BOOLEAN;
+VAR same: BOOLEAN;
+BEGIN part.start := 77; part.count := 78; same := ~U.Part(r, kind, part)
+RETURN same & (part.start = 77) & (part.count = 78)
+END Missing;
+
+PROCEDURE Good(raw: ARRAY OF BYTE): BOOLEAN;
+BEGIN at := 5
+RETURN (U.Parse(raw, 0, LEN(raw), r, at) = U.Ok) & (at = -1)
+END Good;
+
+(* It is refused there, and what was read before is still what it was. *)
+PROCEDURE Bad(raw: ARRAY OF BYTE; where: INTEGER): BOOLEAN;
+VAR good: BOOLEAN;
+BEGIN ASSERT(Good("x:yy"::bytes)); good := (U.Parse(raw, 0, LEN(raw), r, at) = U.Malformed) & (at = where)
+RETURN good & Is("x:yy"::bytes, U.Path, "yy"::bytes)
+END Bad;
+
+(* From this base the reference leads there. In a small array there is no room, and then nothing is written. *)
+PROCEDURE From(base, relative, want: ARRAY OF BYTE): BOOLEAN;
+VAR here, there: Bytes.Range; dst: ARRAY 200 OF BYTE; written, i: INTEGER; good: BOOLEAN;
+
+  PROCEDURE Tight(VAR dst: ARRAY OF BYTE): BOOLEAN;
+  VAR same: BOOLEAN; i: INTEGER;
+  BEGIN
+    FOR i := 0 TO LEN(dst) - 1 DO dst[i] := 77 END; written := 99; same := (U.Resolve(base, relative, here, there, dst, written, at) = U.NoSpace) & (written = 99) & (at = -1);
+    FOR i := 0 TO LEN(dst) - 1 DO same := same & (dst[i] = 77) END
+  RETURN same
+  END Tight;
+
+  PROCEDURE Small(): BOOLEAN;
+  VAR a: ARRAY 1 OF BYTE; b: ARRAY 2 OF BYTE;
+  RETURN Tight(a) & Tight(b)
+  END Small;
+
+BEGIN
+  here.count := LEN(base); there.count := LEN(relative); good := (U.Resolve(base, relative, here, there, dst, written, at) = U.Ok) & (at = -1) & (written = LEN(want));
+  FOR i := 0 TO LEN(want) - 1 DO good := good & (dst[i] = want[i]) END;
+  good := good & (written <= LEN(base) + LEN(relative) + 2) & Small()
+RETURN good
+END From;
+
+PROCEDURE To(relative, want: ARRAY OF BYTE): BOOLEAN;
+RETURN From(Base, relative, want)
+END To;
+
+(* RFC 3986, 1.1.2 and 3. *)
+PROCEDURE Parts;
+VAR raw: ARRAY 40 OF BYTE;
+BEGIN
+  ASSERT(Good("foo://example.com:8042/over/there?name=ferret#nose"::bytes));
+  ASSERT(Is("foo://example.com:8042/over/there?name=ferret#nose"::bytes, U.Scheme, "foo"::bytes) & Is("foo://example.com:8042/over/there?name=ferret#nose"::bytes, U.Host, "example.com"::bytes) & Is("foo://example.com:8042/over/there?name=ferret#nose"::bytes, U.Port, "8042"::bytes));
+  ASSERT(Is("foo://example.com:8042/over/there?name=ferret#nose"::bytes, U.Path, "/over/there"::bytes) & Is("foo://example.com:8042/over/there?name=ferret#nose"::bytes, U.Query, "name=ferret"::bytes) & Is("foo://example.com:8042/over/there?name=ferret#nose"::bytes, U.Fragment, "nose"::bytes) & Missing(U.UserInfo));
+  ASSERT(Good("urn:example:animal:ferret:nose"::bytes) & Is("urn:example:animal:ferret:nose"::bytes, U.Path, "example:animal:ferret:nose"::bytes) & Missing(U.Host));
+  ASSERT(Good("ldap://[2001:db8::7]/c=GB?objectClass?one"::bytes) & Is("ldap://[2001:db8::7]/c=GB?objectClass?one"::bytes, U.Host, "[2001:db8::7]"::bytes) & Is("ldap://[2001:db8::7]/c=GB?objectClass?one"::bytes, U.Query, "objectClass?one"::bytes));
+  ASSERT(Good("mailto:John.Doe@example.com"::bytes) & Missing(U.UserInfo)); ASSERT(Good("tel:+1-816-555-1212"::bytes)); ASSERT(Good("telnet://192.0.2.16:80/"::bytes)); ASSERT(Good("file:///etc/x"::bytes) & Is("file:///etc/x"::bytes, U.Host, ""::bytes));
+  (* Empty is not missing. *)
+  ASSERT(Good("http://a"::bytes) & Missing(U.Query) & Missing(U.Port) & Missing(U.Fragment) & Is("http://a"::bytes, U.Path, ""::bytes));
+  ASSERT(Good("http://@a:?#"::bytes) & Is("http://@a:?#"::bytes, U.UserInfo, ""::bytes) & Is("http://@a:?#"::bytes, U.Port, ""::bytes) & Is("http://@a:?#"::bytes, U.Query, ""::bytes) & Is("http://@a:?#"::bytes, U.Fragment, ""::bytes));
+  ASSERT(Good("//"::bytes) & Is("//"::bytes, U.Host, ""::bytes) & Missing(U.Scheme)); ASSERT(Good("/"::bytes) & Missing(U.Host)); ASSERT(Good(""::bytes) & Is(""::bytes, U.Path, ""::bytes));
+  ASSERT(Good("a:"::bytes) & Is("a:"::bytes, U.Scheme, "a"::bytes)); ASSERT(Good("a/b:c"::bytes) & Missing(U.Scheme)); ASSERT(Good("?a:b"::bytes) & Missing(U.Scheme)); ASSERT(Good("http://u:p:q@h:99999999999999999999"::bytes) & Is("http://u:p:q@h:99999999999999999999"::bytes, U.UserInfo, "u:p:q"::bytes));
+  ASSERT(~U.Part(r, -1, part) & ~U.Part(r, 7, part) & ~U.Part(kept, U.Path, part));
+  (* A piece out of the middle. *)
+  raw[2] := 97; raw[3] := 58; raw[4] := 98; ASSERT((U.Parse(raw, 2, 3, r, at) = U.Ok) & U.Part(r, U.Path, part) & (part.start = 4) & (part.count = 1));
+  ASSERT((U.Parse(raw, -1, 1, r, at) = U.InvalidRange) & (at = -1)); ASSERT(U.Parse(raw, 39, 2, r, at) = U.InvalidRange); ASSERT(U.Parse(raw, 0, -1, r, at) = U.InvalidRange); ASSERT(U.Part(r, U.Path, part) & (part.start = 4))
+END Parts;
+
+PROCEDURE Refused;
+BEGIN
+  ASSERT(Bad(":a"::bytes, 0)); ASSERT(Bad("1a:b"::bytes, 0)); ASSERT(Bad("a_b:c"::bytes, 1)); ASSERT(Bad("a%41:c"::bytes, 1));
+  ASSERT(Bad("a b"::bytes, 1)); ASSERT(Bad("/a\\b"::bytes, 2)); ASSERT(Bad("/\u{E9}"::bytes, 1)); ASSERT(Bad("/a\r\n"::bytes, 2)); ASSERT(Bad("/\u{7F}"::bytes, 1)); ASSERT(Bad("/[x]"::bytes, 1)); ASSERT(Bad("?a^"::bytes, 2)); ASSERT(Bad("#a#b"::bytes, 2)); ASSERT(Bad("?\"\""::bytes, 1));
+  (* Broken escapes: the first place where a digit is missing. *)
+  ASSERT(Bad("/%"::bytes, 2)); ASSERT(Bad("/%4"::bytes, 3)); ASSERT(Bad("/a%G1"::bytes, 3)); ASSERT(Bad("/a%2G"::bytes, 4)); ASSERT(Bad("/%%41"::bytes, 2)); ASSERT(Bad("?%4#"::bytes, 3)); ASSERT(Bad("http://%4/"::bytes, 9)); ASSERT(Bad("http://a%zz@b/"::bytes, 9));
+  ASSERT(Bad("http://a@b@c/"::bytes, 10)); ASSERT(Bad("http://a@b c@d/"::bytes, 10)); ASSERT(Bad("http://a b:c:d/"::bytes, 8)); ASSERT(Bad("http://[x"::bytes, 8)); ASSERT(Bad("http://a:b:c/"::bytes, 9)); ASSERT(Bad("http://a:8x/"::bytes, 10)); ASSERT(Bad("http://a:-1"::bytes, 9)); ASSERT(Bad("http://a:%38"::bytes, 9)); ASSERT(Bad("http://::1/"::bytes, 8)); ASSERT(Bad("http://a[/"::bytes, 8))
+END Refused;
+
+(* RFC 3986, 3.2.2. *)
+PROCEDURE Addresses;
+BEGIN
+  ASSERT(Good("//[::]"::bytes)); ASSERT(Good("//[::1]:80"::bytes)); ASSERT(Good("//[1::]"::bytes)); ASSERT(Good("//[1:2:3:4:5:6:7:8]"::bytes)); ASSERT(Good("//[1:2:3:4:5:6:7::]"::bytes)); ASSERT(Good("//[::2:3:4:5:6:7:8]"::bytes)); ASSERT(Good("//[ABCD:ef01::9]"::bytes));
+  ASSERT(Good("//[::1.2.3.4]"::bytes)); ASSERT(Good("//[1:2:3:4:5:6:255.255.255.255]"::bytes)); ASSERT(Good("//[1111:2222:3333:4444:5555:6666:255.255.255.255]"::bytes)); ASSERT(Good("//[::ffff:192.0.2.1]"::bytes)); ASSERT(Good("//[v1.a:b]"::bytes)); ASSERT(Good("//[V1.x]"::bytes) & Is("//[V1.x]"::bytes, U.Host, "[V1.x]"::bytes)); ASSERT(Good("//[vFf.!$&'()*+,;=:]"::bytes));
+  ASSERT(Bad("//[]"::bytes, 3)); ASSERT(Bad("//[::1"::bytes, 6)); ASSERT(Bad("//[::1]a"::bytes, 7)); ASSERT(Bad("//[:1]"::bytes, 4)); ASSERT(Bad("//[1:]"::bytes, 5)); ASSERT(Bad("//[1:::2]"::bytes, 6)); ASSERT(Bad("//[1::2::3]"::bytes, 8)); ASSERT(Bad("//[::g]"::bytes, 5));
+  ASSERT(Bad("//[12345::]"::bytes, 7)); ASSERT(Bad("//[1:2:3:4:5:6:7]"::bytes, 16)); ASSERT(Bad("//[1:2:3:4:5:6:7:8:9]"::bytes, 19)); ASSERT(Bad("//[1:2:3:4:5:6:7:8::]"::bytes, 20)); ASSERT(Bad("//[1:2:3:4::5:6:7:8]"::bytes, 19));
+  ASSERT(Bad("//[::256.1.1.1]"::bytes, 7)); ASSERT(Bad("//[::01.1.1.1]"::bytes, 6)); ASSERT(Bad("//[::1.1.1]"::bytes, 10)); ASSERT(Bad("//[::1.1.1.1.1]"::bytes, 14)); ASSERT(Bad("//[::1.1.1.1:1]"::bytes, 12)); ASSERT(Bad("//[1.2.3.4]"::bytes, 10)); ASSERT(Bad("//[::1..1.1]"::bytes, 7));
+  ASSERT(Bad("//[v.a]"::bytes, 4)); ASSERT(Bad("//[v1]"::bytes, 5)); ASSERT(Bad("//[v1.]"::bytes, 6)); ASSERT(Bad("//[v1.%41]"::bytes, 6)); ASSERT(Bad("//[fe80::1%25en0]"::bytes, 10))
+END Addresses;
+
+(* RFC 3986, 5.4.1 and 5.4.2, each line of them. *)
+PROCEDURE Examples;
+BEGIN
+  ASSERT(To("g:h"::bytes, "g:h"::bytes)); ASSERT(To("g"::bytes, "http://a/b/c/g"::bytes)); ASSERT(To("./g"::bytes, "http://a/b/c/g"::bytes)); ASSERT(To("g/"::bytes, "http://a/b/c/g/"::bytes)); ASSERT(To("/g"::bytes, "http://a/g"::bytes)); ASSERT(To("//g"::bytes, "http://g"::bytes));
+  ASSERT(To("?y"::bytes, "http://a/b/c/d;p?y"::bytes)); ASSERT(To("g?y"::bytes, "http://a/b/c/g?y"::bytes)); ASSERT(To("#s"::bytes, "http://a/b/c/d;p?q#s"::bytes)); ASSERT(To("g#s"::bytes, "http://a/b/c/g#s"::bytes)); ASSERT(To("g?y#s"::bytes, "http://a/b/c/g?y#s"::bytes));
+  ASSERT(To(";x"::bytes, "http://a/b/c/;x"::bytes)); ASSERT(To("g;x"::bytes, "http://a/b/c/g;x"::bytes)); ASSERT(To("g;x?y#s"::bytes, "http://a/b/c/g;x?y#s"::bytes)); ASSERT(To(""::bytes, "http://a/b/c/d;p?q"::bytes)); ASSERT(To("."::bytes, "http://a/b/c/"::bytes)); ASSERT(To("./"::bytes, "http://a/b/c/"::bytes));
+  ASSERT(To(".."::bytes, "http://a/b/"::bytes)); ASSERT(To("../"::bytes, "http://a/b/"::bytes)); ASSERT(To("../g"::bytes, "http://a/b/g"::bytes)); ASSERT(To("../.."::bytes, "http://a/"::bytes)); ASSERT(To("../../"::bytes, "http://a/"::bytes)); ASSERT(To("../../g"::bytes, "http://a/g"::bytes));
+
+  ASSERT(To("../../../g"::bytes, "http://a/g"::bytes)); ASSERT(To("../../../../g"::bytes, "http://a/g"::bytes)); ASSERT(To("/./g"::bytes, "http://a/g"::bytes)); ASSERT(To("/../g"::bytes, "http://a/g"::bytes)); ASSERT(To("g."::bytes, "http://a/b/c/g."::bytes)); ASSERT(To(".g"::bytes, "http://a/b/c/.g"::bytes));
+  ASSERT(To("g.."::bytes, "http://a/b/c/g.."::bytes)); ASSERT(To("..g"::bytes, "http://a/b/c/..g"::bytes)); ASSERT(To("./../g"::bytes, "http://a/b/g"::bytes)); ASSERT(To("./g/."::bytes, "http://a/b/c/g/"::bytes)); ASSERT(To("g/./h"::bytes, "http://a/b/c/g/h"::bytes)); ASSERT(To("g/../h"::bytes, "http://a/b/c/h"::bytes));
+  ASSERT(To("g;x=1/./y"::bytes, "http://a/b/c/g;x=1/y"::bytes)); ASSERT(To("g;x=1/../y"::bytes, "http://a/b/c/y"::bytes)); ASSERT(To("g?y/./x"::bytes, "http://a/b/c/g?y/./x"::bytes)); ASSERT(To("g?y/../x"::bytes, "http://a/b/c/g?y/../x"::bytes)); ASSERT(To("g#s/./x"::bytes, "http://a/b/c/g#s/./x"::bytes));
+  ASSERT(To("g#s/../x"::bytes, "http://a/b/c/g#s/../x"::bytes)); ASSERT(To("http:g"::bytes, "http:g"::bytes))      (* the strict reading *)
+END Examples;
+
+PROCEDURE More;
+VAR base, relative: ARRAY 8 OF BYTE; here, there: Bytes.Range; dst: ARRAY 8 OF BYTE; written: INTEGER; exact: ARRAY 5 OF BYTE; less: ARRAY 4 OF BYTE;
+BEGIN
+  ASSERT(To("/a//."::bytes, "http://a/a//"::bytes)); ASSERT(To("/a//b/.."::bytes, "http://a/a//"::bytes)); ASSERT(To("/a/.."::bytes, "http://a/"::bytes)); ASSERT(To("/a///b"::bytes, "http://a/a///b"::bytes)); ASSERT(To("?"::bytes, "http://a/b/c/d;p?"::bytes)); ASSERT(To("#"::bytes, "http://a/b/c/d;p?q#"::bytes));
+  (* Two dots that are written with escapes lead nowhere here. *)
+  ASSERT(To("/x/%2e%2e/g"::bytes, "http://a/x/%2e%2e/g"::bytes)); ASSERT(To("/x/.%2E/g"::bytes, "http://a/x/.%2E/g"::bytes));
+  ASSERT(From("http://a"::bytes, "g"::bytes, "http://a/g"::bytes)); ASSERT(From("http://a"::bytes, "../g"::bytes, "http://a/g"::bytes)); ASSERT(From("http://u@a:1#f"::bytes, "g"::bytes, "http://u@a:1/g"::bytes)); ASSERT(From("http://a?q#f"::bytes, ""::bytes, "http://a?q"::bytes)); ASSERT(From("http://a?q"::bytes, "//b"::bytes, "http://b"::bytes));
+  ASSERT(From("urn:a:b"::bytes, "c"::bytes, "urn:c"::bytes)); ASSERT(From("a:b/c"::bytes, "../../d"::bytes, "a:/d"::bytes)); ASSERT(From("a:b/c"::bytes, "d"::bytes, "a:b/d"::bytes));
+  (* No host may come out of a path. *)
+  ASSERT(From("a:/b"::bytes, "/..//c"::bytes, "a:/.//c"::bytes)); ASSERT(From("a:b"::bytes, "x:/.//c"::bytes, "x:/.//c"::bytes)); ASSERT(From("a:b"::bytes, "b/..//c"::bytes, "a:/.//c"::bytes)); ASSERT(From("http://h/b"::bytes, "/..//c"::bytes, "http://h//c"::bytes)); ASSERT(From("a:/x"::bytes, "//h/..//c"::bytes, "a://h//c"::bytes));
+  (* Room for exactly a:/cd, and for one byte less. *)
+  base[0] := 97; base[1] := 58; base[2] := 47; relative[0] := 99; relative[1] := 100; here.count := 3; there.count := 2; written := 9;
+  ASSERT((U.Resolve(base, relative, here, there, less, written, at) = U.NoSpace) & (written = 9) & (less[0] = 0)); ASSERT((U.Resolve(base, relative, here, there, exact, written, at) = U.Ok) & (written = 5) & (exact[4] = 100));
+  (* Which of the two is wrong, and where. *)
+  base[0] := 97; base[1] := 58; base[2] := 32; relative[0] := 98; relative[1] := 32; here.count := 3; there.count := 2; written := 9;
+  ASSERT((U.Resolve(base, relative, here, there, dst, written, at) = U.InvalidBase) & (at = 2)); here.count := 1; ASSERT((U.Resolve(base, relative, here, there, dst, written, at) = U.InvalidBase) & (at = -1));
+  here.count := 2; ASSERT((U.Resolve(base, relative, here, there, dst, written, at) = U.Malformed) & (at = 1)); there.count := 9; ASSERT((U.Resolve(base, relative, here, there, dst, written, at) = U.InvalidRange) & (at = -1)); ASSERT((written = 9) & (dst[0] = 0))
+END More;
+
+PROCEDURE main(): INTEGER;
+BEGIN Parts; Refused; Addresses; Examples; More
+RETURN 0
+END main;
+END Main.

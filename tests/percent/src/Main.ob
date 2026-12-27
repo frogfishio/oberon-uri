@@ -1,0 +1,79 @@
+MODULE Main;
+(* URI.Percent against tables, and against a second encoder written from RFC 3986 and RFC 3629. *)
+IMPORT P := URI.Percent, Text;
+
+VAR text, kept: STRING; at: INTEGER;
+
+PROCEDURE Good(raw, want: STRING): BOOLEAN;
+RETURN (P.Decode(raw, text, at) = P.Ok) & (text = want) & (at = -1)
+END Good;
+
+(* Both decoders refuse it at the same place and leave the result alone. *)
+PROCEDURE Bad(raw: STRING; status, where: INTEGER): BOOLEAN;
+VAR same: BOOLEAN;
+BEGIN text := "kept"; same := (P.Decode(raw, text, at) = status) & (at = where); at := -2
+RETURN same & (P.DecodeValue(raw, text, at) = status) & (at = where) & (text = "kept")
+END Bad;
+
+PROCEDURE Escaped(b: INTEGER): STRING;
+VAR digits: STRING;
+BEGIN digits := "0123456789ABCDEF"
+RETURN "%" + STR(digits[b DIV 16]) + STR(digits[b MOD 16])
+END Escaped;
+
+(* One character, by the table of RFC 3629. *)
+PROCEDURE Expected(c: INTEGER): STRING;
+VAR result: STRING;
+BEGIN
+  IF c < 80H THEN
+    IF Text.Contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~", STR(CHR(c))) THEN result := STR(CHR(c)) ELSE result := Escaped(c) END
+  ELSIF c < 800H THEN result := Escaped(192 + c DIV 64) + Escaped(128 + c MOD 64)
+  ELSIF c < 10000H THEN result := Escaped(224 + c DIV 4096) + Escaped(128 + c DIV 64 MOD 64) + Escaped(128 + c MOD 64)
+  ELSE result := Escaped(240 + c DIV 262144) + Escaped(128 + c DIV 4096 MOD 64) + Escaped(128 + c DIV 64 MOD 64) + Escaped(128 + c MOD 64) END
+RETURN result
+END Expected;
+
+PROCEDURE CheckCharacters;
+VAR c: INTEGER; s: STRING;
+BEGIN
+  WHILE c <= 10FFFFH DO
+    IF (c < 0D800H) OR (c > 0DFFFH) THEN
+      s := "x" + STR(CHR(c)) + "y"; ASSERT(P.EncodeValue(s) = "x" + Expected(c) + "y");
+      ASSERT(P.EncodeSegment(s, text) = P.Ok); ASSERT(text = "x" + Expected(c) + "y"); ASSERT(Good(text, s));
+      ASSERT(P.DecodeValue(P.EncodeValue(s), text, at) = P.Ok); ASSERT(text = s)
+    END;
+    IF c < 900H THEN INC(c) ELSIF (c < 0D7F0H) OR (c > 0E010H) & (c < 0FFF0H) OR (c > 10010H) & (c < 10FF00H) THEN INC(c, 61) ELSE INC(c) END
+  END
+END CheckCharacters;
+
+PROCEDURE CheckTables;
+BEGIN
+  ASSERT(Good("", "")); ASSERT(Good("a%2Fb", "a/b")); ASSERT(Good("a%2fb", "a/b")); ASSERT(Good("a+b", "a+b")); ASSERT(Good("%252F", "%2F")); ASSERT(Good("%00", "\u{0}")); ASSERT(Good("%F0%9F%90%9F", "\u{1F41F}")); ASSERT(Good("!$&'()*,;=:@/?", "!$&'()*,;=:@/?"));
+  ASSERT(P.DecodeValue("a+b%2B%20", text, at) = P.Ok); ASSERT(text = "a b+ ");
+  ASSERT(Bad("%", P.Malformed, 0)); ASSERT(Bad("a%", P.Malformed, 1)); ASSERT(Bad("ab%2", P.Malformed, 2)); ASSERT(Bad("%2G", P.Malformed, 0)); ASSERT(Bad("%G2", P.Malformed, 0)); ASSERT(Bad("%%41", P.Malformed, 0)); ASSERT(Bad("%-1", P.Malformed, 0)); ASSERT(Bad("%u0041", P.Malformed, 0));
+  ASSERT(Bad("a b", P.Malformed, 1)); ASSERT(Bad("a\r\n", P.Malformed, 1)); ASSERT(Bad("a\u{7F}", P.Malformed, 1)); ASSERT(Bad("caf\u{E9}", P.Malformed, 3));
+  ASSERT(Bad("a%80", P.InvalidText, 1)); ASSERT(Bad("a%41%C3", P.InvalidText, 4)); ASSERT(Bad("%C3a", P.InvalidText, 0)); ASSERT(Bad("ab%C0%AF", P.InvalidText, 2)); ASSERT(Bad("%E0%80%AF", P.InvalidText, 0)); ASSERT(Bad("%ED%A0%80", P.InvalidText, 0)); ASSERT(Bad("%F4%90%80%80", P.InvalidText, 0)); ASSERT(Bad("%FF", P.InvalidText, 0)); ASSERT(Bad("%C3%A9%A9", P.InvalidText, 6));
+  text := "kept"; ASSERT(P.EncodeSegment(".", text) = P.DotSegment); ASSERT(P.EncodeSegment("..", text) = P.DotSegment); ASSERT(text = "kept");
+  ASSERT(P.EncodeSegment("...", text) = P.Ok); ASSERT(text = "..."); ASSERT(P.EncodeSegment("", text) = P.Ok); ASSERT(text = "");
+  ASSERT(P.EncodeSegment("../x", text) = P.Ok); ASSERT(text = "..%2Fx"); ASSERT(P.EncodeValue("..") = "..");
+  ASSERT((P.DecodeSegment("a%2Fb+", text, at) = P.Ok) & (text = "a/b+") & (at = -1)); ASSERT((P.DecodeSegment("%2E%2E%2E", text, at) = P.Ok) & (text = "...")); ASSERT((P.DecodeSegment("", text, at) = P.Ok) & (text = "")); text := "kept";
+  ASSERT((P.DecodeSegment("%2e%2E", text, at) = P.DotSegment) & (at = 0)); ASSERT(P.DecodeSegment(".%2e", text, at) = P.DotSegment); ASSERT(P.DecodeSegment("..", text, at) = P.DotSegment); ASSERT(P.DecodeSegment("%2e", text, at) = P.DotSegment); ASSERT(P.DecodeSegment(".", text, at) = P.DotSegment);
+  ASSERT((P.DecodeSegment("a%", text, at) = P.Malformed) & (at = 1)); ASSERT((P.DecodeSegment("a%FF", text, at) = P.InvalidText) & (at = 1)); ASSERT(text = "kept");
+  (* The first mistake counts, of whichever kind it is. *)
+  ASSERT(Bad("%FF%", P.InvalidText, 0)); ASSERT(Bad("%C3", P.InvalidText, 0)); ASSERT(Bad("%C3%", P.Malformed, 3));
+  ASSERT(LEN(P.Describe(P.DotSegment)) > 0); ASSERT(P.Describe(99) = "unknown status 99")
+END CheckTables;
+
+(* Longer than any piece that the library works in. *)
+PROCEDURE CheckLong;
+VAR n: INTEGER;
+BEGIN
+  FOR n := 250 TO 260 DO ASSERT(Text.Repeat("a", n, kept)); kept := kept + "\u{E9}z"; ASSERT(P.EncodeSegment(kept, text) = P.Ok); ASSERT(LEN(text) = n + 7); ASSERT(Good(text, kept)); ASSERT(P.Decode(P.EncodeValue(kept) + "%", text, at) = P.Malformed); ASSERT(at = n + 7) END;
+  ASSERT(Text.Repeat("\u{E9} ", 20000, kept)); text := P.EncodeValue(kept); ASSERT(LEN(text) = 180000); ASSERT(Good(text, kept))
+END CheckLong;
+
+PROCEDURE main(): INTEGER;
+BEGIN CheckTables; CheckCharacters; CheckLong
+RETURN 0
+END main;
+END Main.

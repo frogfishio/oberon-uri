@@ -1,0 +1,50 @@
+(* The segments of a path, and the pairs of a query: split first, then decode. *)
+MODULE Main;
+IMPORT Strings := URI.Strings, Percent := URI.Percent, Text;
+
+(* "/north%20sea/a%2Fb" gives "north sea|a/b|". FALSE if a segment is broken or leads elsewhere. *)
+PROCEDURE Segments(path: STRING; VAR list: STRING): BOOLEAN;
+VAR scan: Text.Scanner; item, segment: STRING; good: BOOLEAN; at: INTEGER;
+BEGIN
+  good := Text.Fields(path, "/", scan) & Text.NextField(scan, item) & (item = "");      (* nothing stands before the first slash *)
+  WHILE good & Text.NextField(scan, item) DO
+    good := Percent.DecodeSegment(item, segment, at) = Percent.Ok;
+    list := list + (segment + "|")
+  END
+RETURN good
+END Segments;
+
+(* The value of the first pair with this name. FALSE if there is none, or if a pair before it is broken. *)
+PROCEDURE Find(query, name: STRING; VAR value: STRING): BOOLEAN;
+VAR scan: Text.Scanner; item, left, right, thisName, thisValue: STRING; good, isFound: BOOLEAN; at: INTEGER;
+BEGIN
+  good := Text.Fields(query, "&", scan);
+  WHILE good & ~isFound & Text.NextField(scan, item) DO
+    IF ~Text.Cut(item, "=", left, right) THEN left := item; right := "" END;
+    good := (Percent.DecodeValue(left, thisName, at) = Percent.Ok) & (Percent.DecodeValue(right, thisValue, at) = Percent.Ok);
+    isFound := good & (thisName = name); IF isFound THEN value := thisValue END
+  END
+RETURN isFound
+END Find;
+
+(* The brackets matter: without them each step copies all that is there already. *)
+PROCEDURE Add(VAR query: STRING; name, value: STRING);
+BEGIN
+  IF query # "" THEN query := query + ("&" + Percent.EncodeValue(name) + "=" + Percent.EncodeValue(value))
+  ELSE query := Percent.EncodeValue(name) + "=" + Percent.EncodeValue(value) END
+END Add;
+
+PROCEDURE main(): INTEGER;
+VAR parts: Strings.Parts; url, list, value: STRING; at: INTEGER;
+BEGIN
+  parts.scheme := "https"; parts.host := "tide.example"; parts.hasHost := TRUE; parts.path := "/north%20sea/a%2Fb";
+  Add(parts.query, "station", "Den Helder"); Add(parts.query, "note", "50% & more"); parts.hasQuery := TRUE;
+  ASSERT(Strings.Join(parts, url) = Strings.Ok);
+  ASSERT(url = "https://tide.example/north%20sea/a%2Fb?station=Den%20Helder&note=50%25%20%26%20more");
+
+  ASSERT(Strings.Split(url, parts, at) = Strings.Ok);
+  ASSERT(Segments(parts.path, list) & (list = "north sea|a/b|")); ASSERT(~Segments("/a/%2e%2e/b", list));
+  ASSERT(Find(parts.query, "note", value) & (value = "50% & more")); ASSERT(~Find(parts.query, "day", value) & (value = "50% & more"))
+RETURN 0
+END main;
+END Main.

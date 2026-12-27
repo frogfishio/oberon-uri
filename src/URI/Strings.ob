@@ -1,0 +1,259 @@
+(** URIs as texts: take one apart, put one together, and find where a link leads. RFC 3986, and nothing beyond it: a space or a letter
+    outside ASCII is refused. Put such text in with URI.Percent, one part at a time.
+
+      status := Strings.Split("http://a.example:8080/tide?day=1", parts, errorAt);     parts.host = "a.example", parts.port = "8080"
+      status := Strings.Resolve("http://a.example/x/y", "../z", result, errorAt);      result = "http://a.example/z" *)
+MODULE URI.Strings;
+IMPORT URI, Percent := URI.Percent, S := URI.Internal.Syntax, Lines := URI.Internal.Lines, Text;
+
+CONST
+  (** Done. *)
+  Ok* = URI.Ok;
+  (** The text is no reference of RFC 3986. errorAt is the first character that is wrong, or the end if something is missing there. *)
+  Malformed* = URI.Malformed;
+  (** From Resolve: the base is no URI with a scheme. errorAt is a place in the base, or -1 if only the scheme is missing. *)
+  InvalidBase* = URI.InvalidBase;
+  (** From Join: these parts give no URI, or one that would be read with other parts, or a part has a text though its has... is FALSE. *)
+  InvalidParts* = 7;
+
+TYPE
+  (** The parts of a reference, as they stand in it: nothing is decoded. scheme is empty if there is none. Every reference has a path,
+      though it is often empty. http://a? has a query, an empty one, and http://a has none: hasQuery tells, and the same goes for
+      userInfo, host, port and fragment. host keeps the brackets of [::1]. port has digits, but it can be empty or too large.
+      For Join a text and its has... have to agree: a text where has... is FALSE is refused. *)
+  Parts* = RECORD
+    scheme*, userInfo*, host*, port*, path*, query*, fragment*: STRING;
+    hasUserInfo*, hasHost*, hasPort*, hasQuery*, hasFragment*: BOOLEAN
+  END;
+
+  (* What is kept of a path, from the front to the back. *)
+  Piece = POINTER TO RECORD start, count: INTEGER; next: Piece END;
+
+(* Whether the characters from start to end may stand in this part. If not, at is the first that is wrong, or end. *)
+PROCEDURE Fits(text: STRING; start, end, kind: INTEGER; VAR at: INTEGER): BOOLEAN;
+VAR i: INTEGER; fits: BOOLEAN;
+
+  PROCEDURE IsHex(i: INTEGER): BOOLEAN;
+  VAR good: BOOLEAN;
+  BEGIN IF (i < end) & (text[i] < 80X) THEN good := S.Hex(ORD(text[i])) END;
+    IF ~good THEN at := i END
+  RETURN good
+  END IsHex;
+
+BEGIN
+  i := start; fits := TRUE;
+  WHILE fits & (i < end) DO
+    IF text[i] = "%" THEN fits := IsHex(i + 1) & IsHex(i + 2); INC(i, 3)
+    ELSIF text[i] < 80X THEN fits := S.Allowed(ORD(text[i]), kind); IF fits THEN INC(i) ELSE at := i END
+    ELSE fits := FALSE; at := i END
+  END
+RETURN fits
+END Fits;
+
+(* The first character from start on that is one of these, or end. *)
+PROCEDURE Find(text: STRING; start, end: INTEGER; a, b, c, d: CHAR): INTEGER;
+BEGIN WHILE (start < end) & (text[start] # a) & (text[start] # b) & (text[start] # c) & (text[start] # d) DO INC(start) END
+RETURN start
+END Find;
+
+(* What stands between [ and ]. An address of IPv6 has 45 characters at most, so if there are more, the mistake is among the first
+   64. An address of a later version may have any length. *)
+PROCEDURE IsAddress(text: STRING; start, end: INTEGER; VAR at: INTEGER): BOOLEAN;
+VAR data: ARRAY 64 OF BYTE; i, count: INTEGER; good: BOOLEAN;   (* LIMITS.md#longest-address *)
+BEGIN
+  count := end - start; IF count > LEN(data) THEN count := LEN(data) END; good := TRUE;
+  FOR i := 0 TO count - 1 DO IF text[start + i] < 80X THEN data[i] := ORD(text[start + i]) ELSE data[i] := 0 END END;
+  IF (start < end) & ((text[start] = "v") OR (text[start] = "V")) & (count < end - start) THEN
+    i := start + 1; WHILE (i < end) & (text[i] < 80X) & S.Hex(ORD(text[i])) DO INC(i) END;
+    IF (i = start + 1) OR (i = end) OR (text[i] # ".") THEN good := FALSE; at := i
+    ELSE
+      INC(i); IF i = end THEN good := FALSE; at := i END;
+      WHILE good & (i < end) DO IF text[i] < 80X THEN good := S.Allowed(ORD(text[i]), S.UserInfo) ELSE good := FALSE END; IF good THEN INC(i) ELSE at := i END END
+    END
+  ELSE good := S.Literal(data, 0, count, at); IF ~good THEN INC(at, start) END END
+RETURN good
+END IsAddress;
+
+(** Take text apart. Ok or Malformed. If it is not Ok, errorAt is an index into text, and parts stays as it was. *)
+PROCEDURE Split*(text: STRING; VAR parts: Parts; VAR errorAt: INTEGER): INTEGER;
+VAR p: Parts; at, end, stop, status, colon: INTEGER; good: BOOLEAN;
+
+  (* Take the characters up to stop, if they may stand in this part. *)
+  PROCEDURE Take(kind, stop: INTEGER; VAR part: STRING): BOOLEAN;
+  VAR good: BOOLEAN;
+  BEGIN good := Fits(text, at, stop, kind, errorAt); IF good THEN part := Lines.Part(text, at, stop - at); at := stop END
+  RETURN good
+  END Take;
+
+  PROCEDURE TakeScheme(stop: INTEGER): BOOLEAN;
+  VAR i: INTEGER; ch: CHAR; good: BOOLEAN;
+  BEGIN
+    good := TRUE;
+    WHILE good & (i < stop) DO
+      ch := text[i]; good := ch < 80X;
+      IF good THEN good := S.Alpha(ORD(ch)) OR (i > 0) & (S.Digit(ORD(ch)) OR (ch = "+") OR (ch = "-") OR (ch = ".")) END;
+      IF good THEN INC(i) END
+    END;
+    good := good & (stop > 0); IF good THEN p.scheme := Lines.Part(text, 0, stop); at := stop + 1 ELSE errorAt := i END
+  RETURN good
+  END TakeScheme;
+
+  PROCEDURE TakeServer(stop: INTEGER): BOOLEAN;
+  VAR sign, i: INTEGER; good: BOOLEAN;
+  BEGIN
+    good := TRUE; sign := Find(text, at, stop, "@", "@", "@", "@");
+    IF sign < stop THEN good := Take(S.UserInfo, sign, p.userInfo); p.hasUserInfo := good; INC(at) END;
+    IF good THEN
+      p.hasHost := TRUE; colon := stop;
+      IF (at < stop) & (text[at] = "[") THEN
+        i := Find(text, at, stop, "]", "]", "]", "]");
+        IF ~IsAddress(text, at + 1, i, errorAt) THEN good := FALSE
+        ELSIF i = stop THEN good := FALSE; errorAt := stop
+        ELSE
+          p.host := Lines.Part(text, at, i + 1 - at); at := i + 1;
+          IF at < stop THEN IF text[at] = ":" THEN colon := at ELSE good := FALSE; errorAt := at END END
+        END
+      ELSE
+        colon := Find(text, at, stop, ":", ":", ":", ":"); good := Take(S.Host, colon, p.host)
+      END
+    END;
+    IF good & (colon < stop) THEN
+      INC(at); i := at; WHILE (i < stop) & (text[i] >= "0") & (text[i] <= "9") DO INC(i) END;
+      IF i < stop THEN good := FALSE; errorAt := i ELSE p.hasPort := TRUE; p.port := Lines.Part(text, at, stop - at); at := stop END
+    END
+  RETURN good
+  END TakeServer;
+
+BEGIN
+  end := LEN(text); errorAt := -1; good := TRUE;
+  stop := Find(text, 0, end, "/", "?", "#", ":"); IF stop < end THEN IF text[stop] = ":" THEN good := TakeScheme(stop) END END;
+  IF good & (at + 1 < end) THEN
+    IF (text[at] = "/") & (text[at + 1] = "/") THEN INC(at, 2); good := TakeServer(Find(text, at, end, "/", "?", "#", "#")) END
+  END;
+  good := good & Take(S.Path, Find(text, at, end, "?", "#", "#", "#"), p.path);
+  IF good & (at < end) THEN IF text[at] = "?" THEN INC(at); p.hasQuery := TRUE; good := Take(S.Query, Find(text, at, end, "#", "#", "#", "#"), p.query) END END;
+  IF good & (at < end) THEN INC(at); p.hasFragment := TRUE; good := Take(S.Fragment, end, p.fragment) END;
+  IF good THEN parts := p; status := Ok ELSE status := Malformed END
+RETURN status
+END Split;
+
+(* Section 5.3. *)
+PROCEDURE Whole(p: Parts): STRING;
+VAR line: Lines.Line;
+
+  PROCEDURE Add(before, part, after: STRING);
+  BEGIN Lines.AddPart(line, before, 0, LEN(before)); Lines.AddPart(line, part, 0, LEN(part)); Lines.AddPart(line, after, 0, LEN(after))
+  END Add;
+
+BEGIN
+  IF LEN(p.scheme) > 0 THEN Add("", p.scheme, ":") END;
+  IF p.hasHost THEN Add("//", "", ""); IF p.hasUserInfo THEN Add("", p.userInfo, "@") END; Add("", p.host, ""); IF p.hasPort THEN Add(":", p.port, "") END END;
+  Add("", p.path, ""); IF p.hasQuery THEN Add("?", p.query, "") END; IF p.hasFragment THEN Add("#", p.fragment, "") END
+RETURN Lines.Take(line)
+END Whole;
+
+(** Put parts together. Ok only if Split takes the text apart into the same parts again, else InvalidParts, and text stays as it was.
+    So no part can slip into another: a host "a/b", a query with a # or a port without a host is refused.
+    To remove a part, empty its text and set its has... to FALSE. To add one, set both. If they do not agree, the parts are refused. *)
+PROCEDURE Join*(parts: Parts; VAR text: STRING): INTEGER;
+VAR back: Parts; whole: STRING; status, at: INTEGER;
+BEGIN
+  whole := Whole(parts); status := InvalidParts;
+  IF Split(whole, back, at) = Ok THEN
+    IF (back.scheme = parts.scheme) & (back.hasUserInfo = parts.hasUserInfo) & (back.userInfo = parts.userInfo) & (back.hasHost = parts.hasHost)
+      & (back.host = parts.host) & (back.hasPort = parts.hasPort) & (back.port = parts.port) & (back.path = parts.path) & (back.hasQuery = parts.hasQuery)
+      & (back.query = parts.query) & (back.hasFragment = parts.hasFragment) & (back.fragment = parts.fragment) THEN text := whole; status := Ok END
+  END
+RETURN status
+END Join;
+
+(* Section 5.2.4: path without its dot segments. It goes from the back to the front, so that a .. is known before the segment that it
+   takes away, and each character is looked at once. *)
+PROCEDURE Straight(path: STRING): STRING;
+VAR kept, old: Piece; line: Lines.Line; from, left, right, dots, up: INTEGER; isFirst, isRooted, isTrailing, going, cut: BOOLEAN;
+
+  PROCEDURE Dots(left, right: INTEGER): INTEGER;
+  VAR n: INTEGER;
+  BEGIN
+    IF (right - left = 1) & (path[left] = ".") THEN n := 1 ELSIF (right - left = 2) & (path[left] = ".") & (path[left + 1] = ".") THEN n := 2 END
+  RETURN n
+  END Dots;
+
+BEGIN
+  (* Dot segments before the first name of a path without a slash lead nowhere. *)
+  going := TRUE;
+  WHILE going DO
+    right := from; WHILE (right < LEN(path)) & (path[right] # "/") DO INC(right) END;
+    going := (right < LEN(path)) & (Dots(from, right) > 0); IF going THEN from := right + 1 END
+  END;
+  isRooted := (from < LEN(path)) & (path[from] = "/"); IF isRooted THEN INC(from) END;
+  right := LEN(path); isFirst := TRUE; going := TRUE;
+  WHILE going DO
+    left := right; WHILE (left > from) & (path[left - 1] # "/") DO DEC(left) END;
+    dots := Dots(left, right);
+    IF isFirst THEN isTrailing := (dots > 0) & (isRooted OR (left > from)); isFirst := FALSE END;
+    IF dots = 2 THEN INC(up); cut := TRUE
+    ELSIF dots = 1 THEN cut := TRUE
+    ELSIF up > 0 THEN DEC(up); cut := TRUE
+    ELSIF ~cut & (kept # NIL) THEN INC(kept.count, right + 1 - left); kept.start := left
+    ELSE old := kept; NEW(kept); ASSERT(kept # NIL); kept.start := left; kept.count := right - left; kept.next := old; cut := FALSE END;
+    IF left = from THEN going := FALSE ELSE right := left - 1 END
+  END;
+  isRooted := isRooted OR (kept # NIL) & (kept.start > from);      (* a/../b gives /b: so says the standard *)
+  IF isRooted OR isTrailing & (kept = NIL) THEN Lines.Add(line, "/") END;
+  WHILE kept # NIL DO
+    Lines.AddPart(line, path, kept.start, kept.count); old := kept; kept := kept.next; FREE(old);
+    IF (kept # NIL) OR isTrailing THEN Lines.Add(line, "/") END
+  END
+RETURN Lines.Take(line)
+END Straight;
+
+(* The path of base up to its last slash, and then path. *)
+PROCEDURE Merged(base: Parts; path: STRING): STRING;
+VAR line: Lines.Line; count: INTEGER;
+BEGIN
+  IF base.hasHost & (LEN(base.path) = 0) THEN Lines.Add(line, "/")
+  ELSE count := LEN(base.path); WHILE (count > 0) & (base.path[count - 1] # "/") DO DEC(count) END; Lines.AddPart(line, base.path, 0, count) END;
+  Lines.AddPart(line, path, 0, LEN(path))
+RETURN Lines.Take(line)
+END Merged;
+
+(** Where the link relative leads from the page base. Dot segments are gone from the result, unless relative has no path and takes that
+    of base. An escaped one stays: whoever decodes the path afterwards has to look again, and URI.Percent.DecodeSegment does.
+    Ok, Malformed for relative, or InvalidBase. If it is not Ok, result stays as it was, and errorAt is an index into relative, or into
+    base after InvalidBase, or -1. The part after # comes from relative alone. *)
+PROCEDURE Resolve*(base, relative: STRING; VAR result: STRING; VAR errorAt: INTEGER): INTEGER;
+VAR b, r: Parts; status: INTEGER;
+BEGIN
+  status := Split(base, b, errorAt);
+  IF (status # Ok) OR (LEN(b.scheme) = 0) THEN status := InvalidBase ELSE status := Split(relative, r, errorAt) END;
+  IF status = Ok THEN
+    IF LEN(r.scheme) > 0 THEN r.path := Straight(r.path)
+    ELSE
+      r.scheme := b.scheme;
+      IF r.hasHost THEN r.path := Straight(r.path)
+      ELSE
+        r.userInfo := b.userInfo; r.hasUserInfo := b.hasUserInfo; r.host := b.host; r.hasHost := b.hasHost; r.port := b.port; r.hasPort := b.hasPort;
+        IF LEN(r.path) = 0 THEN r.path := b.path; IF ~r.hasQuery THEN r.query := b.query; r.hasQuery := b.hasQuery END
+        ELSIF r.path[0] = "/" THEN r.path := Straight(r.path)
+        ELSE r.path := Straight(Merged(b, r.path)) END
+      END
+    END;
+    (* a:/.//b must not become a://b, where b is a host. RFC 3986, 3.3, forbids such a path, and 5.3 forgets it. *)
+    IF ~r.hasHost & Text.StartsWith(r.path, "//") THEN r.path := "/." + r.path END;
+    result := Whole(r)
+  END
+RETURN status
+END Resolve;
+
+(** One sentence for people about a status of this module or of URI.Percent. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = InvalidBase THEN text := "the base is no URI with a scheme"
+  ELSIF status = InvalidParts THEN text := "these parts give no URI, or not the same parts back, or one has a text though it is said to be missing"
+  ELSIF status = Malformed THEN text := "the text is no URI, or it has a character that has to be escaped"
+  ELSE text := Percent.Describe(status) END
+RETURN text
+END Describe;
+END URI.Strings.

@@ -1,0 +1,44 @@
+(** Internal, and may change in any version. Puts a text together character by character, in time that grows with its length.
+    STOPGAP: Text.Substr, Text.Encode and Text.Decode of stdlib 1.0.0 take many times as long. Measure again with 1.1.0, and take
+    those of the stdlib if they are as fast. *)
+MODULE URI.Internal.Lines;
+
+CONST Block = 256;   (* LIMITS.md#blocks *)
+
+TYPE Line* = RECORD text: STRING; block: ARRAY Block + 1 OF CHAR; used: INTEGER END;
+
+(* So that text + more can stay in its place: nobody else holds it. *)
+PROCEDURE Release(VAR text: STRING): STRING;
+VAR result, none: STRING;
+BEGIN result := text; text := none
+RETURN result
+END Release;
+
+PROCEDURE Pour(VAR l: Line);
+BEGIN l.block[l.used] := 0X; l.text := Release(l.text) + STR(l.block); l.used := 0
+END Pour;
+
+(* A block ends with NUL, so that one goes in by itself. *)
+PROCEDURE Add*(VAR l: Line; ch: CHAR);
+BEGIN
+  IF (l.used = LEN(l.block) - 1) OR (ch = 0X) THEN Pour(l) END;
+  IF ch = 0X THEN l.text := Release(l.text) + STR(ch) ELSE l.block[l.used] := ch; INC(l.used) END
+END Add;
+
+PROCEDURE AddPart*(VAR l: Line; text: STRING; start, count: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := start TO start + count - 1 DO Add(l, text[i]) END
+END AddPart;
+
+(* What was collected. The line is empty then. *)
+PROCEDURE Take*(VAR l: Line): STRING;
+BEGIN Pour(l)
+RETURN Release(l.text)
+END Take;
+
+PROCEDURE Part*(text: STRING; start, count: INTEGER): STRING;
+VAR l: Line;
+BEGIN AddPart(l, text, start, count)
+RETURN Take(l)
+END Part;
+END URI.Internal.Lines.

@@ -1,0 +1,114 @@
+MODULE Main;
+(* Four times as much text takes four times the work, and not sixteen times: a stranger may have written it. It counts processor time, so
+   a busy computer changes little. That comes from the C library, so link with --crt -l c on Linux. *)
+IMPORT U := URI, S := URI.Strings, P := URI.Percent, Bytes, Text;
+
+CONST Size = 240000;   (* characters, and then four times as many *)
+
+TYPE Work = PROCEDURE (text: STRING); Moment = ARRAY 2 OF INTEGER;   (* seconds and ns *)
+     Loop = PROCEDURE (VAR raw: ARRAY OF BYTE);
+
+VAR some: ARRAY Size OF BYTE; many: ARRAY 4 * Size OF BYTE; room: ARRAY 4 * Size + 100 OF BYTE;
+
+EXTERN "C" PROCEDURE gettime(clock: INT32; VAR time: Moment): INT32 ["clock_gettime"];
+
+(* The processor time of this program in ns. Its clock is number 12 on macOS and 2 on Linux, and each system refuses the other number. *)
+PROCEDURE Used(): INTEGER;
+VAR time: Moment;
+BEGIN IF gettime(12, time) # 0 THEN ASSERT(gettime(2, time) = 0) END
+RETURN 1000000000 * time[0] + time[1]
+END Used;
+
+PROCEDURE Taken(text: STRING);
+VAR parts: S.Parts; whole: STRING; at: INTEGER;
+BEGIN ASSERT(S.Split(text, parts, at) = S.Ok); ASSERT(S.Join(parts, whole) = S.Ok)
+END Taken;
+
+PROCEDURE Followed(text: STRING);
+VAR result: STRING; at: INTEGER;
+BEGIN ASSERT(S.Resolve("http://a.example/x/y", text, result, at) = S.Ok); ASSERT(S.Resolve("http://a.example/" + text, "../z", result, at) = S.Ok)
+END Followed;
+
+PROCEDURE Escaped(text: STRING);
+VAR back: STRING; at: INTEGER;
+BEGIN ASSERT(P.Decode(P.EncodeValue(text), back, at) = P.Ok); ASSERT(LEN(back) = LEN(text))
+END Escaped;
+
+PROCEDURE Spent(work: Work; piece: STRING; size: INTEGER): INTEGER;
+VAR text: STRING; from: INTEGER;
+BEGIN ASSERT(Text.Repeat(piece, size DIV LEN(piece), text)); from := Used(); work(text)
+RETURN Used() - from
+END Spent;
+
+(* The first time can be out of the common, so up to five attempts. *)
+PROCEDURE Even(work: Work; piece: STRING): BOOLEAN;
+VAR tries, once: INTEGER; even: BOOLEAN;
+BEGIN WHILE ~even & (tries < 5) DO INC(tries); once := Spent(work, piece, Size); even := Spent(work, piece, 4 * Size) < 8 * once END
+RETURN even
+END Even;
+
+(* ---- Module URI, in arrays ---- *)
+
+(* Look at each byte of each part. *)
+PROCEDURE Read(VAR raw: ARRAY OF BYTE; r: U.Reference): INTEGER;
+VAR kind, i, sum: INTEGER; part: Bytes.Range;
+BEGIN FOR kind := U.Scheme TO U.Fragment DO IF U.Part(r, kind, part) THEN FOR i := part.start TO part.start + part.count - 1 DO INC(sum, raw[i]) END END END
+RETURN sum
+END Read;
+
+(* The whole array is one path: taken apart, followed, and left again. *)
+PROCEDURE Long(VAR raw: ARRAY OF BYTE);
+VAR r: U.Reference; all, base, up: Bytes.Range; written, at: INTEGER;
+BEGIN
+  all.count := LEN(raw); ASSERT(U.Parse(raw, 0, LEN(raw), r, at) = U.Ok); ASSERT(Read(raw, r) > 0);
+  base.count := 20; ASSERT(U.Resolve("http://a.example/x/y"::bytes, raw, base, all, room, written, at) = U.Ok);
+  raw[0] := 97; raw[1] := 58; raw[2] := 47; up.count := 4; ASSERT(U.Resolve(raw, "../z"::bytes, all, up, room, written, at) = U.Ok)
+END Long;
+
+(* The first loop that a program writes: a page full of links, one a line, each taken out of the one array and followed. *)
+PROCEDURE Page(VAR raw: ARRAY OF BYTE);
+VAR r: U.Reference; link, base: Bytes.Range; dst: ARRAY 100 OF BYTE; end, written, at, links: INTEGER;
+BEGIN
+  base.count := 20;
+  WHILE end < LEN(raw) DO
+    link.start := end; WHILE (end < LEN(raw)) & (raw[end] # 10) DO INC(end) END;
+    link.count := end - link.start; INC(end); INC(links);
+    ASSERT(U.Parse(raw, link.start, link.count, r, at) = U.Ok); written := Read(raw, r);
+    ASSERT(U.Resolve("http://a.example/x/y"::bytes, raw, base, link, dst, written, at) = U.Ok)
+  END;
+  ASSERT(links >= LEN(raw) DIV 20)
+END Page;
+
+(* The page is also the array that holds the base. *)
+PROCEDURE Bases(VAR raw: ARRAY OF BYTE);
+VAR base, up: Bytes.Range; dst: ARRAY 100 OF BYTE; end, written, at: INTEGER;
+BEGIN
+  up.count := 4;
+  WHILE end < LEN(raw) DO
+    base.start := end; WHILE (end < LEN(raw)) & (raw[end] # 10) DO INC(end) END; base.count := end - base.start; INC(end);
+    ASSERT(U.Resolve(raw, "../z"::bytes, base, up, dst, written, at) = U.Ok)
+  END
+END Bases;
+
+PROCEDURE Cost(loop: Loop; piece: ARRAY OF BYTE; VAR raw: ARRAY OF BYTE): INTEGER;
+VAR i, from: INTEGER;
+BEGIN FOR i := 0 TO LEN(raw) - 1 DO raw[i] := piece[i MOD LEN(piece)] END; from := Used(); loop(raw)
+RETURN Used() - from
+END Cost;
+
+PROCEDURE Level(loop: Loop; piece: ARRAY OF BYTE): BOOLEAN;
+VAR tries, once: INTEGER; even: BOOLEAN;
+BEGIN WHILE ~even & (tries < 5) DO INC(tries); once := Cost(loop, piece, some); even := Cost(loop, piece, many) < 8 * once END
+RETURN even
+END Level;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(Even(Taken, "a")); ASSERT(Even(Taken, "?/")); ASSERT(Even(Taken, "%41"));
+  ASSERT(Even(Followed, "a/")); ASSERT(Even(Followed, "../")); ASSERT(Even(Followed, "a/../")); ASSERT(Even(Followed, "a/b/../")); ASSERT(Even(Followed, "x/x/./"));
+  ASSERT(Level(Long, "aaaa"::bytes)); ASSERT(Level(Long, "a/"::bytes)); ASSERT(Level(Long, "../../..//"::bytes)); ASSERT(Level(Long, "a/../"::bytes)); ASSERT(Level(Long, "%41%2F"::bytes));
+  ASSERT(Level(Page, "a/../b?c#d\n"::bytes)); ASSERT(Level(Page, "//h/../b\n/x\n"::bytes)); ASSERT(Level(Bases, "s://h/a/b\n"::bytes));
+  ASSERT(Even(Escaped, "a")); ASSERT(Even(Escaped, "\u{1F41F} "))
+RETURN 0
+END main;
+END Main.

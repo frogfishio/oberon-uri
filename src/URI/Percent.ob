@@ -1,0 +1,116 @@
+(** Text into a URI and out of it. Encode one part at a time, then join the parts. Split a URI first, then decode the parts. Only
+    letters, digits and - . _ ~ stay as they are. All else becomes UTF-8 with an escape for each byte, so that no text can end a part
+    of the URI or begin another. *)
+MODULE URI.Percent;
+IMPORT URI, Lines := URI.Internal.Lines, U := Text.UTF8, Bytes, Text;
+
+CONST
+  (** Done. *)
+  Ok* = URI.Ok;
+  (** A % without two hexadecimal digits, a space, a control character, or a character outside ASCII. *)
+  Malformed* = URI.Malformed;
+  (** The escapes are not UTF-8. *)
+  InvalidText* = 5;
+  (** From EncodeSegment and DecodeSegment: "." and ".." mean another place in a path, escaped or not. *)
+  DotSegment* = 6;
+
+PROCEDURE Digit(value: INTEGER): INTEGER;
+BEGIN IF value < 10 THEN INC(value, 48) ELSE INC(value, 55) END
+RETURN value
+END Digit;
+
+(* -1 if it is none. *)
+PROCEDURE Value(ch: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN
+  value := -1;
+  IF (ch >= 48) & (ch <= 57) THEN value := ch - 48 ELSIF (ch >= 65) & (ch <= 70) THEN value := ch - 55 ELSIF (ch >= 97) & (ch <= 102) THEN value := ch - 87 END
+RETURN value
+END Value;
+
+PROCEDURE Plain(b: INTEGER): BOOLEAN;
+RETURN (b >= 48) & (b <= 57) OR (b >= 65) & (b <= 90) OR (b >= 97) & (b <= 122) OR (b = 45) OR (b = 46) OR (b = 95) OR (b = 126)
+END Plain;
+
+(** For any part, and above all for the name or the value of a pair in a query: "a b&c" gives "a%20b%26c". *)
+PROCEDURE EncodeValue*(text: STRING): STRING;
+VAR line: Lines.Line; i, k, count: INTEGER; bytes: ARRAY 4 OF BYTE;   (* LIMITS.md#bytes-of-a-character *)
+BEGIN
+  FOR i := 0 TO LEN(text) - 1 DO
+    IF Plain(ORD(text[i])) THEN Lines.Add(line, text[i])
+    ELSE
+      count := 0; ASSERT(U.Encode(bytes, count, ORD(text[i])) = U.Ok);
+      FOR k := 0 TO count - 1 DO Lines.Add(line, "%"); Lines.Add(line, CHR(Digit(bytes[k] DIV 16))); Lines.Add(line, CHR(Digit(bytes[k] MOD 16))) END
+    END
+  END
+RETURN Lines.Take(line)
+END EncodeValue;
+
+(** For one segment of a path, which is what stands between two slashes: "a/b" gives "a%2Fb". Ok, or DotSegment for "." and "..", and
+    then segment stays as it was. *)
+PROCEDURE EncodeSegment*(text: STRING; VAR segment: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN IF (text = ".") OR (text = "..") THEN status := DotSegment ELSE segment := EncodeValue(text) END
+RETURN status
+END EncodeSegment;
+
+(* The first thing that is wrong counts, so that errorAt is never behind another mistake. *)
+PROCEDURE Unescape(text: STRING; isValue: BOOLEAN; VAR result: STRING; VAR errorAt: INTEGER): INTEGER;
+VAR line: Lines.Line; i, step, b, high, low, held, heldAt, scalar, status, code: INTEGER;
+    bytes: ARRAY 4 OF BYTE; rest: Bytes.Range;      (* the bytes of one character *)   (* LIMITS.md#bytes-of-a-character *)
+BEGIN
+  WHILE (i < LEN(text)) & (status = Ok) DO
+    b := ORD(text[i]); high := 0; low := 0; step := 1;
+    IF b = 37 THEN
+      high := -1; IF i + 2 < LEN(text) THEN high := Value(ORD(text[i + 1])); low := Value(ORD(text[i + 2])) END;
+      b := 16 * high + low; step := 3
+    ELSIF isValue & (b = 43) THEN b := 32
+    ELSIF (b <= 32) OR (b >= 127) THEN high := -1 END;
+    IF (high < 0) OR (low < 0) THEN status := Malformed; errorAt := i
+    ELSIF (held = 0) & (b < 128) THEN Lines.Add(line, CHR(b))   (* LIMITS.md#characters-of-ascii *)
+    ELSE
+      IF held = 0 THEN heldAt := i END;
+      bytes[held] := b; INC(held); rest.start := 0; rest.count := held; code := U.Next(bytes, rest, scalar);
+      IF code = U.Ok THEN Lines.Add(line, CHR(scalar)); held := 0 ELSIF code # U.NeedMore THEN status := InvalidText; errorAt := heldAt END
+    END;
+    INC(i, step)
+  END;
+  IF (status = Ok) & (held > 0) THEN status := InvalidText; errorAt := heldAt END;
+  IF status = Ok THEN result := Lines.Take(line); errorAt := -1 END
+RETURN status
+END Unescape;
+
+(** Any part but a pair of a query. The result can hold any character, also "/" and NUL, and it can be "..": do not use it for a file
+    name. Ok, Malformed or InvalidText. If it is not Ok, errorAt is an index into text, and result stays as it was. *)
+PROCEDURE Decode*(text: STRING; VAR result: STRING; VAR errorAt: INTEGER): INTEGER;
+RETURN Unescape(text, FALSE, result, errorAt)
+END Decode;
+
+(** One segment of a path. As Decode, but "." and "..", however they are written, give DotSegment, with errorAt 0. The result can
+    still hold any character, also "/" and NUL. *)
+PROCEDURE DecodeSegment*(text: STRING; VAR segment: STRING; VAR errorAt: INTEGER): INTEGER;
+VAR status: INTEGER; decoded: STRING;
+BEGIN
+  status := Unescape(text, FALSE, decoded, errorAt);
+  IF status # Ok THEN ELSIF (decoded = ".") OR (decoded = "..") THEN status := DotSegment; errorAt := 0 ELSE segment := decoded END
+RETURN status
+END DecodeSegment;
+
+(** The name or the value of a pair in a query. As Decode, but a plus sign stands for a space, as browsers write it. *)
+PROCEDURE DecodeValue*(text: STRING; VAR result: STRING; VAR errorAt: INTEGER): INTEGER;
+RETURN Unescape(text, TRUE, result, errorAt)
+END DecodeValue;
+
+(** One sentence for people about a status of this module. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  CASE status OF
+    Ok: text := "ok"
+  | Malformed: text := "the text has a bad escape or a character that a URI cannot hold"
+  | InvalidText: text := "the escapes are not UTF-8"
+  | DotSegment: text := "a segment cannot be . or .."
+  ELSE text := "unknown status " + Text.FromInt(status) END
+RETURN text
+END Describe;
+END URI.Percent.

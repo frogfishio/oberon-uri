@@ -1,0 +1,228 @@
+MODULE Main;
+(* URI.Strings against tables, against module URI, which shares no code with it but the lists of characters, and against the steps of
+   RFC 3986, section 5.2.4, written down one by one. The references for that are made from a seed. *)
+IMPORT S := URI.Strings, U := URI, P := URI.Percent, Bytes, Text;
+
+VAR parts: S.Parts; text: STRING; at, seed: INTEGER;
+
+PROCEDURE Kept(): BOOLEAN;
+RETURN (parts.scheme = "kept") & (text = "kept")
+END Kept;
+
+PROCEDURE Keep;
+BEGIN parts.scheme := "kept"; text := "kept"; at := -7
+END Keep;
+
+PROCEDURE Good(raw: STRING): BOOLEAN;
+VAR back: STRING;
+RETURN (S.Split(raw, parts, at) = S.Ok) & (at = -1) & (S.Join(parts, back) = S.Ok) & (back = raw)
+END Good;
+
+PROCEDURE Bad(raw: STRING; where: INTEGER): BOOLEAN;
+BEGIN Keep
+RETURN (S.Split(raw, parts, at) = S.Malformed) & (at = where) & Kept()
+END Bad;
+
+PROCEDURE Leads(base, relative, want: STRING): BOOLEAN;
+VAR result: STRING;
+RETURN (S.Resolve(base, relative, result, at) = S.Ok) & (at = -1) & (result = want)
+END Leads;
+
+(* With this in the place of its part Join refuses, and text stays. *)
+PROCEDURE Refused(p: S.Parts): BOOLEAN;
+RETURN (S.Join(p, text) = S.InvalidParts) & (text = "kept")
+END Refused;
+
+PROCEDURE Path(p: S.Parts; path: STRING): BOOLEAN;
+VAR q: S.Parts;
+BEGIN q := p; q.path := path
+RETURN Refused(q)
+END Path;
+
+PROCEDURE Host(p: S.Parts; host: STRING): BOOLEAN;
+VAR q: S.Parts;
+BEGIN q := p; q.host := host
+RETURN Refused(q)
+END Host;
+
+PROCEDURE Query(p: S.Parts; query: STRING): BOOLEAN;
+VAR q: S.Parts;
+BEGIN q := p; q.query := query
+RETURN Refused(q)
+END Query;
+
+PROCEDURE Tables;
+VAR long: STRING; p, full, none: S.Parts;
+BEGIN
+  ASSERT(Good("foo://u:p@example.com:8042/over/there?name=ferret#nose"));
+  ASSERT((parts.scheme = "foo") & (parts.userInfo = "u:p") & (parts.host = "example.com") & (parts.port = "8042") & (parts.path = "/over/there") & (parts.query = "name=ferret") & (parts.fragment = "nose"));
+  ASSERT(parts.hasUserInfo & parts.hasHost & parts.hasPort & parts.hasQuery & parts.hasFragment);
+  ASSERT(Good("http://a") & ~parts.hasQuery & ~parts.hasPort & ~parts.hasUserInfo & ~parts.hasFragment); ASSERT(Good("http://@a:?#") & parts.hasQuery & parts.hasPort & parts.hasUserInfo & parts.hasFragment & (parts.query = ""));
+  ASSERT(Good("http://[2001:db8::7]:80/") & (parts.host = "[2001:db8::7]") & (parts.port = "80")); ASSERT(Good("") & ~parts.hasHost); ASSERT(Good("file:///x") & parts.hasHost); ASSERT(Good("//[v1.x]"));
+  ASSERT(Bad("caf\u{E9}/ /", 3)); ASSERT(Bad("\u{E9}:", 0)); ASSERT(Bad("//\u{1F41F}/", 2)); ASSERT(Bad("//[::\u{E9}]/", 5)); ASSERT(Bad("//a:\u{E9}/", 4)); ASSERT(Bad("/%\u{E9}1", 2)); ASSERT(Bad("/a\u{0}", 2)); ASSERT(Bad("//\u{E9}@b@c", 2)); ASSERT(Bad("//%4@b@c", 4)); ASSERT(Bad("//[::1\u{E9}", 6)); ASSERT(Bad("//[::", 5)); ASSERT(Bad("//[v1.a", 7));
+  (* Longer than any address, and longer than the pieces in which texts are put together. *)
+  ASSERT(Text.Repeat("1:", 100, long)); ASSERT(Bad("//[" + long + "]", 19)); ASSERT(Text.Repeat("a", 1000, long));
+  ASSERT(Good("//[v1." + long + "]") & (parts.host = "[v1." + long + "]")); ASSERT(Good("//[V1." + long + "]")); ASSERT(Good("//[V1.x]") & (parts.host = "[V1.x]")); ASSERT(Bad("//[V1." + long + "/]", 1006));
+  ASSERT(Good("//[1111:2222:3333:4444:5555:6666:255.255.255.255]:1") & (LEN(parts.host) = 47) & (parts.port = "1")); ASSERT(Bad("//[1111:2222:3333:4444:5555:6666:255.255.255.2555]", 48)); ASSERT(Bad("//[1111:2222:3333:4444:5555:6666:7777:8888:" + long + "]", 43));
+  ASSERT(Bad("//[v1." + long + "/]", 1006)); ASSERT(Bad("//[v" + long + "]", 1004)); ASSERT(Bad("//[vg" + long + "]", 4)); ASSERT(Bad("//[v" + long + ".]", 1005)); ASSERT(Bad("//[v" + long + ".%]", 1005)); ASSERT(Bad("//[v1." + long + "\u{E9}]", 1006)); ASSERT(Bad("//[V1." + long + "\u{E9}]", 1006));
+  ASSERT(Good(long + "://" + long + "@" + long + "/" + long + "?" + long + "#" + long) & (parts.host = long) & (parts.path = "/" + long));
+
+  (* Join refuses what would be read otherwise. *)
+  p := none; ASSERT((S.Join(p, text) = S.Ok) & (text = "")); p.scheme := "http"; p.host := "a"; p.port := "80"; p.path := "/x"; p.query := "q"; p.fragment := "f"; p.hasHost := TRUE; p.hasPort := TRUE; p.hasQuery := TRUE; p.hasFragment := TRUE;
+  ASSERT((S.Join(p, text) = S.Ok) & (text = "http://a:80/x?q#f")); Keep;
+  ASSERT(Path(p, "x") & Path(p, "/x#y") & Path(p, "/x?y") & Path(p, "/x y"));
+  ASSERT(Query(p, "a#b") & Query(p, "a b"));
+  ASSERT(Host(p, "a/b") & Host(p, "a:1") & Host(p, "u@a") & Host(p, "a?b") & Host(p, "a#b") & Host(p, "[a") & Host(p, "a\u{E9}"));
+  full := p; full.port := "8/"; ASSERT(S.Join(full, text) = S.InvalidParts); full := p; full.scheme := "a:b"; ASSERT(S.Join(full, text) = S.InvalidParts); full := p; full.scheme := ""; ASSERT((S.Join(full, text) = S.Ok) & (text = "//a:80/x?q#f")); Keep;
+  p := none; ASSERT(Path(p, "//a") & Path(p, "a:b")); p.port := "80"; p.hasPort := TRUE; ASSERT(S.Join(p, text) = S.InvalidParts); p := none; p.userInfo := "u"; p.hasUserInfo := TRUE; ASSERT(S.Join(p, text) = S.InvalidParts); ASSERT(Kept());
+  p := none; p.path := "./a:b"; ASSERT((S.Join(p, text) = S.Ok) & (text = "./a:b"));
+
+  (* A part is there or not. What has a text and is said to be missing is a mistake, and no secret stays behind in silence. *)
+  ASSERT(Good("http://u:secret@h:1/x?token=1#f")); Keep; ASSERT(S.Split("http://u:secret@h:1/x?token=1#f", full, at) = S.Ok);
+  p := full; p.hasUserInfo := FALSE; ASSERT(S.Join(p, text) = S.InvalidParts); p := full; p.hasHost := FALSE; ASSERT(S.Join(p, text) = S.InvalidParts); p := full; p.hasPort := FALSE; ASSERT(S.Join(p, text) = S.InvalidParts);
+  p := full; p.hasQuery := FALSE; ASSERT(S.Join(p, text) = S.InvalidParts); p := full; p.hasFragment := FALSE; ASSERT(S.Join(p, text) = S.InvalidParts); ASSERT(Kept());
+  p := full; p.hasUserInfo := FALSE; p.userInfo := ""; p.hasQuery := FALSE; p.query := ""; p.hasFragment := FALSE; p.fragment := ""; ASSERT((S.Join(p, text) = S.Ok) & (text = "http://h:1/x"));
+
+  ASSERT(Leads("http://a/b/c/d;p?q", "../../../g", "http://a/g")); ASSERT(Leads("a:/b", "/..//c", "a:/.//c")); ASSERT(Leads("http://a", "g", "http://a/g"));
+  text := "kept"; ASSERT((S.Resolve("/b", "c", text, at) = S.InvalidBase) & (at = -1)); ASSERT((S.Resolve("x:\u{E9}", "\u{E9}", text, at) = S.InvalidBase) & (at = 2)); ASSERT((S.Resolve("x:y", "a\u{E9}", text, at) = S.Malformed) & (at = 1)); ASSERT(text = "kept");
+  ASSERT((S.Describe(S.InvalidParts) # S.Describe(S.Malformed)) & (S.Describe(S.InvalidBase) # S.Describe(S.Ok)) & (S.Describe(P.DotSegment) = P.Describe(P.DotSegment)))
+END Tables;
+
+(* ---- Against the standard and module URI ---- *)
+
+PROCEDURE Random(below: INTEGER): INTEGER;
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN seed DIV 65536 MOD below
+END Random;
+
+PROCEDURE Pick(choices: STRING): STRING;
+VAR list: STRING; n, i, stop: INTEGER; result: STRING;
+BEGIN
+  n := Random(Text.Count(choices, " ") + 1); list := choices + " ";
+  WHILE n > 0 DO WHILE list[i] # " " DO INC(i) END; INC(i); DEC(n) END;
+  stop := i; WHILE list[stop] # " " DO INC(stop) END; ASSERT(Text.Substr(list, i, stop - i, result))
+RETURN result
+END Pick;
+
+PROCEDURE Steps(): STRING;
+VAR n: INTEGER; path: STRING;
+BEGIN
+  n := Random(7); WHILE n > 0 DO path := path + Pick(". .. / / // a b.c ... %2E ..x : @") ; IF Random(3) > 0 THEN path := path + "/" END; DEC(n) END
+RETURN path
+END Steps;
+
+(* Often right, sometimes not. *)
+PROCEDURE Reference(): STRING;
+VAR text: STRING;
+BEGIN
+  IF Random(3) = 0 THEN text := Pick("a: http: x+y.z-1: 1: : a_:") END;
+  IF Random(3) = 0 THEN text := text + "//" + Pick("h u@h u:p@h:1 @:  [::1] [::1]:8 [1::2::3] a@b@c h:x %41 %4 h[") END;
+  text := text + Steps(); IF Random(4) = 0 THEN text := text + "?" + Pick("q  ?/ %zz ../x [") END; IF Random(4) = 0 THEN text := text + "#" + Pick("f  ../x # \u{E9}") END
+RETURN text
+END Reference;
+
+PROCEDURE After(text: STRING; start: INTEGER): STRING;
+VAR rest: STRING;
+BEGIN ASSERT(Text.Substr(text, start, LEN(text) - start, rest))
+RETURN rest
+END After;
+
+(* RFC 3986, 5.2.4, steps 2A to 2E in this order. *)
+PROCEDURE Removed(path: STRING): STRING;
+VAR in, out, piece: STRING; i: INTEGER;
+
+  PROCEDURE Up;
+  VAR i: INTEGER; kept: STRING;
+  BEGIN i := LEN(out); REPEAT DEC(i) UNTIL (i < 0) OR (out[i] = "/"); IF i > 0 THEN ASSERT(Text.Substr(out, 0, i, kept)) END; out := kept
+  END Up;
+
+BEGIN
+  in := path;
+  WHILE LEN(in) > 0 DO
+    IF Text.StartsWith(in, "../") THEN in := After(in, 3)
+    ELSIF Text.StartsWith(in, "./") THEN in := After(in, 2)
+    ELSIF Text.StartsWith(in, "/./") THEN in := After(in, 2)
+    ELSIF in = "/." THEN in := "/"
+    ELSIF Text.StartsWith(in, "/../") THEN in := After(in, 3); IF LEN(out) > 0 THEN Up END
+    ELSIF in = "/.." THEN in := "/"; IF LEN(out) > 0 THEN Up END
+    ELSIF (in = ".") OR (in = "..") THEN in := ""
+    ELSE i := 1; WHILE (i < LEN(in)) & (in[i] # "/") DO INC(i) END; ASSERT(Text.Substr(in, 0, i, piece)); out := out + piece; in := After(in, i) END
+  END
+RETURN out
+END Removed;
+
+(* RFC 3986, 5.2.2 and 5.3. *)
+PROCEDURE Expected(b, r: S.Parts): STRING;
+VAR t: S.Parts; text: STRING; i: INTEGER;
+BEGIN
+  IF r.scheme # "" THEN t := r; t.path := Removed(r.path)
+  ELSE
+    IF r.hasHost THEN t := r; t.path := Removed(r.path)
+    ELSE
+      t := b; t.query := r.query; t.hasQuery := r.hasQuery;
+      IF r.path = "" THEN IF ~r.hasQuery THEN t.query := b.query; t.hasQuery := b.hasQuery END
+      ELSIF Text.StartsWith(r.path, "/") THEN t.path := Removed(r.path)
+      ELSIF b.hasHost & (b.path = "") THEN t.path := Removed("/" + r.path)
+      ELSE i := LEN(b.path); WHILE (i > 0) & (b.path[i - 1] # "/") DO DEC(i) END; ASSERT(Text.Substr(b.path, 0, i, text)); t.path := Removed(text + r.path) END
+    END;
+    t.scheme := b.scheme
+  END;
+  text := t.scheme + ":"; IF t.hasHost THEN text := text + "//"; IF t.hasUserInfo THEN text := text + t.userInfo + "@" END; text := text + t.host; IF t.hasPort THEN text := text + ":" + t.port END
+  ELSIF Text.StartsWith(t.path, "//") THEN text := text + "/." END;      (* RFC 3986, 3.3: without a host no path begins with two slashes *)
+  text := text + t.path; IF t.hasQuery THEN text := text + "?" + t.query END; IF r.hasFragment THEN text := text + "#" + r.fragment END
+RETURN text
+END Expected;
+
+(* Module URI looks at the bytes, this one at the characters. Up to the first mistake they are the same. *)
+PROCEDURE Load(VAR raw: ARRAY OF BYTE; text: STRING; VAR part: Bytes.Range);
+VAR i: INTEGER;
+BEGIN part.start := 3; part.count := LEN(text); FOR i := 0 TO LEN(text) - 1 DO IF text[i] < 80X THEN raw[3 + i] := ORD(text[i]) ELSE raw[3 + i] := 200 END END
+END Load;
+
+PROCEDURE Same(raw: ARRAY OF BYTE; r: U.Reference; kind: INTEGER; has: BOOLEAN; want: STRING): BOOLEAN;
+VAR part: Bytes.Range; same: BOOLEAN; i: INTEGER;
+BEGIN
+  same := U.Part(r, kind, part) = has; IF same & has THEN same := part.count = LEN(want); IF same THEN FOR i := 0 TO part.count - 1 DO same := same & (raw[part.start + i] = ORD(want[i])) END END END
+RETURN same
+END Same;
+
+PROCEDURE Compare(text: STRING; VAR p: S.Parts): BOOLEAN;
+VAR raw: ARRAY 300 OF BYTE; r: U.Reference; part: Bytes.Range; status, other, back: INTEGER; whole: STRING;
+BEGIN
+  Load(raw, text, part); status := S.Split(text, p, at);
+  ASSERT(U.Parse(raw, 3, part.count, r, other) = status); IF other >= 0 THEN DEC(other, 3) END; ASSERT(other = at);
+  IF status = S.Ok THEN
+    ASSERT(Same(raw, r, U.Scheme, p.scheme # "", p.scheme) & Same(raw, r, U.UserInfo, p.hasUserInfo, p.userInfo) & Same(raw, r, U.Host, p.hasHost, p.host) & Same(raw, r, U.Port, p.hasPort, p.port));
+    ASSERT(Same(raw, r, U.Path, TRUE, p.path) & Same(raw, r, U.Query, p.hasQuery, p.query) & Same(raw, r, U.Fragment, p.hasFragment, p.fragment));
+    back := S.Join(p, whole); ASSERT((back = S.Ok) & (whole = text))
+  END
+RETURN status = S.Ok
+END Compare;
+
+PROCEDURE Follow(base, relative: STRING): BOOLEAN;
+VAR b, r: S.Parts; rawBase, rawRelative: ARRAY 300 OF BYTE; dst: ARRAY 600 OF BYTE; here, there: Bytes.Range; result, want: STRING; written, other, i: INTEGER; right: BOOLEAN;
+BEGIN
+  right := Compare(base, b) & (b.scheme # "") & Compare(relative, r); Load(rawBase, base, here); Load(rawRelative, relative, there); result := "kept";
+  IF right THEN
+    want := Expected(b, r); ASSERT(S.Resolve(base, relative, result, at) = S.Ok); ASSERT(result = want);
+    ASSERT(U.Resolve(rawBase, rawRelative, here, there, dst, written, other) = U.Ok); ASSERT(written = LEN(want)); FOR i := 0 TO written - 1 DO ASSERT(dst[i] = ORD(want[i])) END;
+    ASSERT(Compare(result, b));      (* it is a URI, and mostly there is nothing left to do *)
+    IF (r.scheme # "") OR r.hasHost OR (r.path # "") THEN ASSERT(S.Resolve(result, result, want, at) = S.Ok); ASSERT(want = result) END
+  ELSE
+    other := S.Resolve(base, relative, result, at); ASSERT(other # S.Ok); ASSERT(result = "kept"); ASSERT(U.Resolve(rawBase, rawRelative, here, there, dst, written, i) = other); IF i >= 0 THEN DEC(i, 3) END; ASSERT(i = at)
+  END
+RETURN right
+END Follow;
+
+PROCEDURE Made;
+VAR i, right: INTEGER; base: STRING;
+BEGIN
+  seed := 1; FOR i := 1 TO 20000 DO base := Reference(); IF Random(4) > 0 THEN base := "s:" + base END; IF Follow(base, Reference()) THEN INC(right) END END;
+  ASSERT((right > 4000) & (right < 16000))
+END Made;
+
+PROCEDURE main(): INTEGER;
+BEGIN Tables; Made
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,31 @@
+(* The same without a heap, in arrays of the program. It says nothing if all is well. *)
+MODULE Main;
+IMPORT URI, Bytes;
+
+VAR base, link: Bytes.Range; at: INTEGER;
+
+(* The port stands at 16 to 19, and there is a query, though it is empty. *)
+PROCEDURE Look(raw: ARRAY OF BYTE);
+VAR r: URI.Reference; part: Bytes.Range;
+BEGIN
+  ASSERT(URI.Parse(raw, 0, LEN(raw), r, at) = URI.Ok);
+  ASSERT(URI.Part(r, URI.Port, part) & (part.start = 16) & (part.count = 4));
+  ASSERT(URI.Part(r, URI.Query, part) & (part.count = 0));
+  ASSERT(~URI.Part(r, URI.Fragment, part))
+END Look;
+
+PROCEDURE Follow(page, relative, expected: ARRAY OF BYTE);
+VAR dst: ARRAY 100 OF BYTE; written, i: INTEGER;
+BEGIN
+  base.count := LEN(page); link.count := LEN(relative);
+  ASSERT(URI.Resolve(page, relative, base, link, dst, written, at) = URI.Ok); ASSERT(written = LEN(expected));
+  FOR i := 0 TO written - 1 DO ASSERT(dst[i] = expected[i]) END
+END Follow;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Look("https://tide.ex:8443/a%2Fb?"::bytes);
+  Follow("http://a/b/c/d;p?q"::bytes, "../g"::bytes, "http://a/b/g"::bytes)
+RETURN 0
+END main;
+END Main.

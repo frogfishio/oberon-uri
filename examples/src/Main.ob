@@ -1,0 +1,24 @@
+(* Take a URI apart, build one from texts that hold anything, and follow a link. *)
+MODULE Main;
+IMPORT Strings := URI.Strings, Percent := URI.Percent, Console := IO.Console, IO;
+
+VAR parts: Strings.Parts; url, link, name: STRING; errorAt: INTEGER;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(Strings.Split("http://tide.example:8080/north%20sea?day=1", parts, errorAt) = Strings.Ok);
+  ASSERT((parts.host = "tide.example") & (parts.port = "8080") & (parts.path = "/north%20sea") & (parts.query = "day=1"));
+
+  (* The name has a slash and the value has a question mark. Neither can end its part. *)
+  ASSERT(Percent.EncodeSegment("high/low", name) = Percent.Ok);
+  parts.path := "/" + name; parts.query := "note=" + Percent.EncodeValue("really? & why");
+  ASSERT(Strings.Join(parts, url) = Strings.Ok);
+  ASSERT(url = "http://tide.example:8080/high%2Flow?note=really%3F%20%26%20why");
+
+  (* Where a link on that page leads. *)
+  ASSERT(Strings.Resolve(url, "../charts/./today", link, errorAt) = Strings.Ok);
+  ASSERT(link = "http://tide.example:8080/charts/today");
+  ASSERT(Console.PrintLine(link) = IO.Ok)
+RETURN 0
+END main;
+END Main.

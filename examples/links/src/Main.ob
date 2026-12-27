@@ -1,0 +1,38 @@
+(* A stranger says where to go next, as in login?next=... Send a browser there only if the place is ours. *)
+MODULE Main;
+IMPORT Strings := URI.Strings, Text;
+
+CONST Here = "https://tide.example/login";
+
+(* Each host of ours, by name. A port, a user or a % in the host is never ours. *)
+PROCEDURE IsOurs(parts: Strings.Parts): BOOLEAN;
+RETURN (parts.scheme = "https") & parts.hasHost & (parts.host # "") & ~Text.Contains(parts.host, "%") & ~parts.hasUserInfo & ~parts.hasPort
+     & (Text.EqualFoldASCII(parts.host, "tide.example") OR Text.EqualFoldASCII(parts.host, "help.tide.example"))
+END IsOurs;
+
+(* Where to send the browser: always a whole URL, never the link as it came. *)
+PROCEDURE Next(link: STRING): STRING;
+VAR url, result: STRING; parts: Strings.Parts; at: INTEGER;
+BEGIN
+  result := "https://tide.example/";
+  IF Strings.Resolve(Here, link, url, at) = Strings.Ok THEN
+    ASSERT(Strings.Split(url, parts, at) = Strings.Ok); IF IsOurs(parts) THEN result := url END
+  END
+RETURN result
+END Next;
+
+PROCEDURE IsRefused(link: STRING): BOOLEAN;
+RETURN Next(link) = "https://tide.example/"
+END IsRefused;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(Next("map?day=1") = "https://tide.example/map?day=1"); ASSERT(Next("//help.tide.example/faq") = "https://help.tide.example/faq");
+  ASSERT(IsRefused("https://evil.com") & IsRefused("//evil.com") & IsRefused("javascript:alert(1)") & IsRefused("https://tide.example@evil.com"));
+  (* No host here, evil.com in a browser. *)
+  ASSERT(IsRefused("https:evil.com") & IsRefused("https:/evil.com") & IsRefused("https:///evil.com") & IsRefused("///evil.com"));
+  (* Another host in a browser: evil.com, 127.0.0.1 and evil.com. *)
+  ASSERT(IsRefused("https://%65vil.com/") & IsRefused("https://2130706433/") & IsRefused("/\\evil.com"))
+RETURN 0
+END main;
+END Main.

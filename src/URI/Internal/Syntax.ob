@@ -1,0 +1,95 @@
+(** Internal, and may change in any version. Which characters may stand where in a URI: RFC 3986, appendix A. *)
+MODULE URI.Internal.Syntax;
+
+CONST Scheme* = 0; UserInfo* = 1; Host* = 2; Port* = 3; Path* = 4; Query* = 5; Fragment* = 6;
+
+PROCEDURE Alpha*(b: BYTE): BOOLEAN; RETURN ((b >= 65) & (b <= 90)) OR ((b >= 97) & (b <= 122)) END Alpha;
+PROCEDURE Digit*(b: BYTE): BOOLEAN; RETURN (b >= 48) & (b <= 57) END Digit;
+PROCEDURE Hex*(b: BYTE): BOOLEAN; RETURN Digit(b) OR ((b >= 65) & (b <= 70)) OR ((b >= 97) & (b <= 102)) END Hex;
+PROCEDURE Unreserved(b: BYTE): BOOLEAN;
+RETURN Alpha(b) OR Digit(b) OR (b = 45) OR (b = 46) OR (b = 95) OR (b = 126) END Unreserved;
+PROCEDURE Sub(b: BYTE): BOOLEAN;
+RETURN (b = 33) OR (b = 36) OR (b = 38) OR (b = 39) OR (b = 40) OR (b = 41) OR
+       (b = 42) OR (b = 43) OR (b = 44) OR (b = 59) OR (b = 61) END Sub;
+
+
+(* Whether b may stand in this part as it is. *)
+PROCEDURE Allowed*(b: BYTE; kind: INTEGER): BOOLEAN;
+RETURN Unreserved(b) OR Sub(b) OR ((kind # Host) & (b = 58)) OR ((kind >= Path) & ((b = 64) OR (b = 47))) OR ((kind >= Query) & (b = 63)) END Allowed;
+
+PROCEDURE IPv4(raw: ARRAY OF BYTE; start, end: INTEGER; VAR at: INTEGER): BOOLEAN;
+VAR i, part, n, digits: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := start; part := 0; ok := TRUE;
+  WHILE (i < end) & ok DO
+    n := 0; digits := 0;
+    WHILE (i < end) & Digit(raw[i]) & ok DO
+      IF (digits = 1) & (n = 0) THEN ok := FALSE; at := i
+      ELSE
+        n := n*10+raw[i]-48; INC(digits);
+        IF n > 255 THEN ok := FALSE; at := i ELSE INC(i) END   (* LIMITS.md#largest-number-of-ipv4 *)
+      END
+    END;
+    IF digits = 0 THEN ok := FALSE; at := i ELSE INC(part) END;
+    IF ok & (i < end) THEN
+      IF raw[i] # 46 THEN ok := FALSE; at := i
+      ELSE INC(i); IF i = end THEN ok := FALSE; at := end END END
+    END
+  END;
+  IF ok & (part # 4) THEN ok := FALSE; at := end END
+RETURN ok END IPv4;
+
+(* What stands between [ and ]: an address of IPv6, or one of a later version. If not, at is the first byte that is wrong. *)
+PROCEDURE Literal*(raw: ARRAY OF BYTE; start, end: INTEGER; VAR at: INTEGER): BOOLEAN;
+VAR p, begin, groups, i: INTEGER; compressed, dotted, ok: BOOLEAN;
+BEGIN
+  ok := start < end; compressed := FALSE; groups := 0; p := start;
+  IF ~ok THEN at := end
+  ELSIF (raw[p] = 118) OR (raw[p] = 86) THEN
+    INC(p); begin := p; WHILE (p < end) & Hex(raw[p]) DO INC(p) END;
+    IF p = begin THEN ok := FALSE; at := p
+    ELSIF p = end THEN ok := FALSE; at := end
+    ELSIF raw[p] # 46 THEN ok := FALSE; at := p
+    ELSE
+      INC(p); begin := p;
+      WHILE ok & (p < end) DO
+        IF ~(Unreserved(raw[p]) OR Sub(raw[p]) OR (raw[p] = 58)) THEN ok := FALSE; at := p ELSE INC(p) END
+      END;
+      IF ok & (p = begin) THEN ok := FALSE; at := p END
+    END
+  ELSE
+    IF raw[p] = 58 THEN
+      INC(p); IF (p < end) & (raw[p] = 58) THEN compressed := TRUE; INC(p)
+      ELSE ok := FALSE; at := p END
+    END;
+    WHILE ok & (p < end) DO
+      begin := p; dotted := FALSE;
+      WHILE (p < end) & (raw[p] # 58) DO IF raw[p] = 46 THEN dotted := TRUE END; INC(p) END;
+      IF dotted THEN
+        ok := IPv4(raw, begin, p, at);
+        IF ok & (p # end) THEN ok := FALSE; at := p END;
+        INC(groups, 2)
+      ELSE
+        IF (p = begin) OR (groups >= 8) THEN ok := FALSE; at := begin   (* LIMITS.md#groups-of-an-address *)
+        ELSE
+          i := begin;
+          WHILE ok & (i < p) DO IF (i-begin >= 4) OR ~Hex(raw[i]) THEN ok := FALSE; at := i ELSE INC(i) END END   (* LIMITS.md#digits-of-a-group *)
+        END;
+        INC(groups)
+      END;
+      IF ok & (groups > 8) THEN ok := FALSE; at := begin END;   (* LIMITS.md#groups-of-an-address *)
+      IF ok & (p < end) THEN
+        INC(p);
+        IF p = end THEN ok := FALSE; at := end
+        ELSIF raw[p] = 58 THEN
+          IF compressed THEN ok := FALSE; at := p ELSE compressed := TRUE; INC(p) END
+        END
+      END
+    END;
+    IF ok THEN
+      IF compressed & (groups >= 8) THEN ok := FALSE; at := end   (* LIMITS.md#groups-of-an-address *)
+      ELSIF ~compressed & (groups # 8) THEN ok := FALSE; at := end END
+    END
+  END
+RETURN ok END Literal;
+END URI.Internal.Syntax.
