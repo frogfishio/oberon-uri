@@ -1,23 +1,33 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** URI references and relative resolution over caller-owned bytes. *)
 MODULE URI;
 IMPORT Bytes;
 
 CONST
   Ok* = 0; InvalidRange* = 1; Malformed* = 2; NoSpace* = 3; InvalidBase* = 4;
   Scheme* = 0; UserInfo* = 1; Host* = 2; Port* = 3; Path* = 4; Query* = 5; Fragment* = 6;
+  RegNameMode = 0; UserInfoMode = 1; PathMode = 2; QueryMode = 3;
 TYPE
+  (** Parsed component spans and presence bits. LIMITS.md#uri-components *)
   Reference* = RECORD spans: ARRAY 7 OF Bytes.Range; present: ARRAY 7 OF BOOLEAN; valid: BOOLEAN END;
   PathView = RECORD baseStart, baseCount, refStart, refCount, total, begin, length: INTEGER; synthetic, normal, root, trailing, prefix: BOOLEAN END;
 
+(* Recognize an ASCII alphabetic byte. *)
 PROCEDURE Alpha(b: BYTE): BOOLEAN; RETURN ((b >= 65) & (b <= 90)) OR ((b >= 97) & (b <= 122)) END Alpha;
+(* Recognize an ASCII decimal byte. *)
 PROCEDURE Digit(b: BYTE): BOOLEAN; RETURN (b >= 48) & (b <= 57) END Digit;
+(* Recognize an ASCII hexadecimal byte. *)
 PROCEDURE Hex(b: BYTE): BOOLEAN; RETURN Digit(b) OR ((b >= 65) & (b <= 70)) OR ((b >= 97) & (b <= 102)) END Hex;
+(* Recognize an RFC 3986 unreserved byte. *)
 PROCEDURE Unreserved(b: BYTE): BOOLEAN;
 RETURN Alpha(b) OR Digit(b) OR (b = 45) OR (b = 46) OR (b = 95) OR (b = 126) END Unreserved;
+(* Recognize an RFC 3986 sub-delimiter. *)
 PROCEDURE Sub(b: BYTE): BOOLEAN;
 RETURN (b = 33) OR (b = 36) OR (b = 38) OR (b = 39) OR (b = 40) OR (b = 41) OR
        (b = 42) OR (b = 43) OR (b = 44) OR (b = 59) OR (b = 61) END Sub;
 
-(* mode 0=reg-name, 1=userinfo, 2=path, 3=query/fragment *)
+(* Validate component bytes and percent escapes: each named mode selects its RFC character set. LIMITS.md#uri-grammar *)
 PROCEDURE Validate(raw: ARRAY OF BYTE; start, end, mode: INTEGER; VAR at: INTEGER): BOOLEAN;
 VAR i: INTEGER; b: BYTE; ok: BOOLEAN;
 BEGIN
@@ -25,17 +35,18 @@ BEGIN
   WHILE (i < end) & ok DO
     b := raw[i];
     IF b = 37 THEN
-      IF i+1 >= end THEN at := end; ok := FALSE
+      IF end-i <= 1 THEN at := end; ok := FALSE
       ELSIF ~Hex(raw[i+1]) THEN at := i+1; ok := FALSE
-      ELSIF i+2 >= end THEN at := end; ok := FALSE
+      ELSIF end-i <= 2 THEN at := end; ok := FALSE
       ELSIF ~Hex(raw[i+2]) THEN at := i+2; ok := FALSE
       ELSE INC(i, 3) END
-    ELSIF Unreserved(b) OR Sub(b) OR ((mode >= 1) & (b = 58)) OR
-          ((mode >= 2) & ((b = 64) OR (b = 47))) OR ((mode = 3) & (b = 63)) THEN INC(i)
+    ELSIF Unreserved(b) OR Sub(b) OR ((mode # RegNameMode) & (b = 58)) OR
+          (((mode = PathMode) OR (mode = QueryMode)) & ((b = 64) OR (b = 47))) OR ((mode = QueryMode) & (b = 63)) THEN INC(i)
     ELSE at := i; ok := FALSE END
   END
 RETURN ok END Validate;
 
+(* Validate a dotted decimal IPv4 address. LIMITS.md#ip-literals *)
 PROCEDURE IPv4(raw: ARRAY OF BYTE; start, end: INTEGER; VAR at: INTEGER): BOOLEAN;
 VAR i, part, n, digits: INTEGER; ok: BOOLEAN;
 BEGIN
@@ -58,6 +69,7 @@ BEGIN
   IF ok & (part # 4) THEN ok := FALSE; at := end END
 RETURN ok END IPv4;
 
+(* Validate an IPv6 or IPvFuture literal. LIMITS.md#ip-literals *)
 PROCEDURE Literal(raw: ARRAY OF BYTE; start, end: INTEGER; VAR at: INTEGER): BOOLEAN;
 VAR p, begin, groups, i: INTEGER; compressed, dotted, ok: BOOLEAN;
 BEGIN
@@ -112,13 +124,15 @@ BEGIN
   END
 RETURN ok END Literal;
 
+(** Read one present component without changing span on failure. *)
 PROCEDURE Part*(value: Reference; kind: INTEGER; VAR span: Bytes.Range): BOOLEAN;
 VAR ok: BOOLEAN;
 BEGIN
-  ok := value.valid & (kind >= 0) & (kind <= 6);
+  ok := value.valid & (kind >= 0) & (kind <= Fragment);
   IF ok THEN ok := value.present[kind]; IF ok THEN span := value.spans[kind] END END
 RETURN ok END Part;
 
+(** Parse a URI reference; errorAt identifies malformed bytes. LIMITS.md#uri-grammar *)
 PROCEDURE Parse*(raw: ARRAY OF BYTE; start, count: INTEGER;
                  VAR value: Reference; VAR errorAt: INTEGER): INTEGER;
 VAR r: Reference; p, end, q, authorityEnd, hostStart, hostEnd, colon, atSign, i, status: INTEGER;
@@ -150,7 +164,7 @@ BEGIN
       END;
       hostStart := p;
       IF (status = Ok) & (atSign >= 0) THEN
-        IF ~Validate(raw, p, atSign, 1, errorAt) THEN status := Malformed
+        IF ~Validate(raw, p, atSign, UserInfoMode, errorAt) THEN status := Malformed
         ELSE r.present[UserInfo] := TRUE; r.spans[UserInfo].start := p; r.spans[UserInfo].count := atSign-p; hostStart := atSign+1 END
       END;
       IF status = Ok THEN
@@ -172,7 +186,7 @@ BEGIN
             INC(i)
           END;
           IF colon >= 0 THEN hostEnd := colon END;
-          IF (status = Ok) & ~Validate(raw, hostStart, hostEnd, 0, errorAt) THEN status := Malformed END
+          IF (status = Ok) & ~Validate(raw, hostStart, hostEnd, RegNameMode, errorAt) THEN status := Malformed END
         END;
         IF status = Ok THEN
           r.present[Host] := TRUE; r.spans[Host].start := hostStart; r.spans[Host].count := hostEnd-hostStart;
@@ -189,23 +203,24 @@ BEGIN
     END;
     IF status = Ok THEN
       q := p; WHILE (q < end) & (raw[q] # 63) & (raw[q] # 35) DO INC(q) END;
-      IF ~Validate(raw, p, q, 2, errorAt) THEN status := Malformed
+      IF ~Validate(raw, p, q, PathMode, errorAt) THEN status := Malformed
       ELSE r.present[Path] := TRUE; r.spans[Path].start := p; r.spans[Path].count := q-p; p := q END
     END;
     IF (status = Ok) & (p < end) & (raw[p] = 63) THEN
       INC(p); q := p; WHILE (q < end) & (raw[q] # 35) DO INC(q) END;
-      IF ~Validate(raw, p, q, 3, errorAt) THEN status := Malformed
+      IF ~Validate(raw, p, q, QueryMode, errorAt) THEN status := Malformed
       ELSE r.present[Query] := TRUE; r.spans[Query].start := p; r.spans[Query].count := q-p; p := q END
     END;
     IF (status = Ok) & (p < end) & (raw[p] = 35) THEN
       INC(p);
-      IF ~Validate(raw, p, end, 3, errorAt) THEN status := Malformed
+      IF ~Validate(raw, p, end, QueryMode, errorAt) THEN status := Malformed
       ELSE r.present[Fragment] := TRUE; r.spans[Fragment].start := p; r.spans[Fragment].count := end-p; p := end END
     END;
     IF status = Ok THEN errorAt := -1; r.valid := TRUE; value := r END
   END
 RETURN status END Parse;
 
+(* Read a byte from a possibly merged path. *)
 PROCEDURE VByte(base, rel: ARRAY OF BYTE; view: PathView; index: INTEGER): BYTE;
 VAR b: BYTE;
 BEGIN
@@ -215,6 +230,7 @@ BEGIN
   ELSE b := rel[view.refStart+(index-view.baseCount)] END
 RETURN b END VByte;
 
+(* Identify a literal dot segment. *)
 PROCEDURE IsDot(base, rel: ARRAY OF BYTE; view: PathView; first, last, dots: INTEGER): BOOLEAN;
 VAR ok: BOOLEAN;
 BEGIN
@@ -225,7 +241,7 @@ BEGIN
   END
 RETURN ok END IsDot;
 
-(* Reverse segment analysis uses constant space; a later .. cancels one segment. *)
+(* Reverse segment analysis uses constant space; a later .. cancels one segment. LIMITS.md#uri-grammar *)
 PROCEDURE PathInfo(base, rel: ARRAY OF BYTE; VAR view: PathView);
 VAR right, left, boundary, skipped, selected, sum, firstStart, lastLength: INTEGER;
     isOne, isTwo, keep, done, stripping: BOOLEAN;
@@ -262,6 +278,7 @@ BEGIN
   END
 END PathInfo;
 
+(* Write the normalized path into preflighted output. *)
 PROCEDURE WritePath(base, rel: ARRAY OF BYTE; view: PathView; VAR dst: ARRAY OF BYTE; start: INTEGER);
 VAR right, left, boundary, skipped, emitted, i, p: INTEGER; isOne, isTwo, keep, done: BOOLEAN;
 BEGIN
@@ -290,12 +307,14 @@ BEGIN
   END
 END WritePath;
 
+(* Count or emit one byte safely. LIMITS.md#integer-range *)
 PROCEDURE Byte(VAR dst: ARRAY OF BYTE; VAR n: INTEGER; b: BYTE; writing: BOOLEAN; VAR ok: BOOLEAN);
 BEGIN
   IF n = 9223372036854775807 THEN ok := FALSE
   ELSE IF writing THEN dst[n] := b END; INC(n) END
 END Byte;
 
+(* Count or emit a source component. *)
 PROCEDURE Copy(raw: ARRAY OF BYTE; part: Bytes.Range; VAR dst: ARRAY OF BYTE;
                VAR n: INTEGER; writing: BOOLEAN; VAR ok: BOOLEAN);
 VAR i: INTEGER;
@@ -304,6 +323,7 @@ BEGIN
   WHILE (i < part.count) & ok DO Byte(dst, n, raw[part.start+i], writing, ok); INC(i) END
 END Copy;
 
+(* Count or emit the selected URI components. LIMITS.md#integer-range *)
 PROCEDURE Emit(base, rel: ARRAY OF BYTE; b, r: Reference; view: PathView;
                refScheme, refAuthority, refQuery: BOOLEAN; VAR dst: ARRAY OF BYTE;
                VAR n: INTEGER; writing: BOOLEAN; VAR ok: BOOLEAN);
@@ -342,6 +362,7 @@ BEGIN
   IF r.present[Fragment] THEN Byte(dst, n, 35, writing, ok); Copy(rel, r.spans[Fragment], dst, n, writing, ok) END
 END Emit;
 
+(** Resolve a reference against a base atomically. LIMITS.md#integer-range *)
 PROCEDURE Resolve*(base, relative: ARRAY OF BYTE; basePart, refPart: Bytes.Range;
                    VAR dst: ARRAY OF BYTE; VAR written, errorAt: INTEGER): INTEGER;
 VAR b, r, authority: Reference; view: PathView;

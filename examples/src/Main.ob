@@ -1,0 +1,23 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT U := URI, Bytes, IO, Console := IO.Console;
+
+(* Copy a literal into caller-owned byte storage. *)
+PROCEDURE Put(VAR dst: ARRAY OF BYTE; text: ARRAY OF CHAR): INTEGER;
+VAR i: INTEGER;
+BEGIN i := 0; WHILE (i < LEN(text)) & (text[i] # 0X) DO dst[i] := ORD(text[i]); INC(i) END
+RETURN i END Put;
+
+PROCEDURE main(): INTEGER;
+VAR base, relative, output: ARRAY 64 OF BYTE; text: ARRAY 64 OF CHAR;
+    b, r, display: Bytes.Range; written, at, sent: INTEGER;
+BEGIN
+  text := "http://a/b/c/d;p?q"; b.start := 0; b.count := Put(base, text);
+  text := "../g"; r.start := 0; r.count := Put(relative, text);
+  ASSERT(U.Resolve(base, relative, b, r, output, written, at) = U.Ok);
+  output[written] := 10; display.start := 0; display.count := written + 1;
+  ASSERT(Console.WriteAllRange(Console.Stdout, output, display, sent) = IO.Ok);
+  ASSERT(sent = display.count)
+RETURN 0 END main;
+END Main.

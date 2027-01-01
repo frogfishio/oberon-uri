@@ -1,3 +1,5 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
 IMPORT U := URI, Bytes;
 
@@ -28,7 +30,7 @@ BEGIN
   text := "g"; rp.start := 0; rp.count := Load(rel, text);
   text := "http://a/g"; n := Load(want, text);
   ASSERT((U.Resolve(base, rel, bp, rp, out, written, at) = U.Ok) & (written = n));
-  FOR i := 0 TO n-1 DO ASSERT(out[i] = want[i]) END
+  FOR i := 0 TO n-1 DO ASSERT(want[i] = out[i]) END
 END EmptyBase;
 
 PROCEDURE main(): INTEGER;
@@ -75,6 +77,22 @@ BEGIN
   text := "http://u@a:/"; n := Load(raw, text); ASSERT(U.Parse(raw, 0, n, ref, at) = U.Ok);
   ASSERT(U.Part(ref, U.UserInfo, part) & (part.count = 1));
   ASSERT(U.Part(ref, U.Port, part) & (part.count = 0));
+  text := "http://a/#x"; n := Load(raw, text); ASSERT(U.Parse(raw, 0, n, ref, at) = U.Ok);
+  ASSERT(U.Part(ref, U.Fragment, part) & (part.count = 1));
+  part.start := 99; part.count := 98;
+  ASSERT(~U.Part(ref, -1, part) & (part.start = 99) & (part.count = 98));
+  ASSERT(~U.Part(ref, 7, part) & (part.start = 99) & (part.count = 98));
+  text := "http://[1:2:3:4:5:6:7:8:9]/"; n := Load(raw, text);
+  ASSERT(U.Parse(raw, 0, n, ref, at) = U.Malformed);
+  ASSERT(U.Part(ref, U.Fragment, part)); ASSERT(part.count = 1);
+  text := "http://[1:2:3:4:5:6:7::8]/"; n := Load(raw, text);
+  ASSERT(U.Parse(raw, 0, n, ref, at) = U.Malformed);
+  text := "http://[::ffff:192.00.2.1]/"; n := Load(raw, text);
+  ASSERT(U.Parse(raw, 0, n, ref, at) = U.Malformed);
+  text := "http://[v1.a:b]/"; n := Load(raw, text);
+  ASSERT(U.Parse(raw, 0, n, ref, at) = U.Ok);
+  text := "http://a/%"; n := Load(raw, text);
+  ASSERT((U.Parse(raw, 0, n, ref, at) = U.Malformed) & (at = n));
   EmptyBase
 RETURN 0 END main;
 END Main.
